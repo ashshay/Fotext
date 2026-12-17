@@ -477,3 +477,171 @@ class WritingDay {
   final String day;
   final int chars;
 }
+
+/// 跟书走的写作共创多轮对话楼层（按章节断点分组，支持多候选 Swipes，
+/// 发送上下文时仅携带当前生效候选 [activeText]，避免废弃版本膨胀 token）。
+class BookChatMessage {
+  const BookChatMessage({
+    required this.id,
+    required this.bookId,
+    required this.chapterId,
+    required this.chapterTitle,
+    required this.seq,
+    required this.role,
+    this.swipes = const [''],
+    this.swipeIndex = 0,
+    this.reasoningSwipes = const [''],
+    this.model = '',
+    this.promptTokens = 0,
+    this.completionTokens = 0,
+    this.cachedTokens = 0,
+    this.systemSent = '',
+    this.userSent = '',
+    this.interrupted = false,
+    this.createdAt = 0,
+    this.updatedAt = 0,
+  });
+
+  final String id;
+  final String bookId;
+  final String chapterId;
+  final String chapterTitle;
+  final int seq;
+
+  /// `'user'` 或 `'assistant'`。
+  final String role;
+  final List<String> swipes;
+  final int swipeIndex;
+  final List<String> reasoningSwipes;
+  final String model;
+  final int promptTokens;
+  final int completionTokens;
+  final int cachedTokens;
+  final String systemSent;
+  final String userSent;
+  final bool interrupted;
+  final int createdAt;
+  final int updatedAt;
+
+  bool get isUser => role == 'user';
+  int get swipeCount => swipes.isEmpty ? 1 : swipes.length;
+  int get safeSwipeIndex =>
+      swipes.isEmpty ? 0 : swipeIndex.clamp(0, swipes.length - 1);
+  String get activeText => swipes.isEmpty ? '' : swipes[safeSwipeIndex];
+  String get activeReasoning {
+    final idx = safeSwipeIndex;
+    if (idx < 0 || idx >= reasoningSwipes.length) return '';
+    return reasoningSwipes[idx];
+  }
+
+  BookChatMessage copyWith({
+    String? chapterId,
+    String? chapterTitle,
+    int? seq,
+    List<String>? swipes,
+    int? swipeIndex,
+    List<String>? reasoningSwipes,
+    String? model,
+    int? promptTokens,
+    int? completionTokens,
+    int? cachedTokens,
+    String? systemSent,
+    String? userSent,
+    bool? interrupted,
+    int? updatedAt,
+  }) => BookChatMessage(
+    id: id,
+    bookId: bookId,
+    chapterId: chapterId ?? this.chapterId,
+    chapterTitle: chapterTitle ?? this.chapterTitle,
+    seq: seq ?? this.seq,
+    role: role,
+    swipes: swipes ?? this.swipes,
+    swipeIndex: swipeIndex ?? this.swipeIndex,
+    reasoningSwipes: reasoningSwipes ?? this.reasoningSwipes,
+    model: model ?? this.model,
+    promptTokens: promptTokens ?? this.promptTokens,
+    completionTokens: completionTokens ?? this.completionTokens,
+    cachedTokens: cachedTokens ?? this.cachedTokens,
+    systemSent: systemSent ?? this.systemSent,
+    userSent: userSent ?? this.userSent,
+    interrupted: interrupted ?? this.interrupted,
+    createdAt: createdAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+  );
+
+  BookChatMessage withActiveText(String text, {String? reasoning}) {
+    final list = swipes.isEmpty ? <String>[''] : List<String>.of(swipes);
+    final idx = safeSwipeIndex;
+    list[idx] = text;
+    final rList = List<String>.of(reasoningSwipes);
+    while (rList.length < list.length) {
+      rList.add('');
+    }
+    if (reasoning != null) rList[idx] = reasoning;
+    return copyWith(swipes: list, swipeIndex: idx, reasoningSwipes: rList);
+  }
+
+  BookChatMessage appendSwipe(String text, {String reasoning = ''}) {
+    final list = <String>[...swipes, text];
+    final rList = List<String>.of(reasoningSwipes);
+    while (rList.length < list.length - 1) {
+      rList.add('');
+    }
+    rList.add(reasoning);
+    return copyWith(
+      swipes: list,
+      swipeIndex: list.length - 1,
+      reasoningSwipes: rList,
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'bookId': bookId,
+    'chapterId': chapterId,
+    'chapterTitle': chapterTitle,
+    'seq': seq,
+    'role': role,
+    'swipes': swipes,
+    'swipeIndex': swipeIndex,
+    'reasoningSwipes': reasoningSwipes,
+    'model': model,
+    'promptTokens': promptTokens,
+    'completionTokens': completionTokens,
+    'cachedTokens': cachedTokens,
+    'systemSent': systemSent,
+    'userSent': userSent,
+    'interrupted': interrupted,
+    'createdAt': createdAt,
+    'updatedAt': updatedAt,
+  };
+
+  static BookChatMessage fromJson(Map<String, Object?> json) {
+    final rawSwipes = (json['swipes'] as List?) ?? const [''];
+    final swipes = rawSwipes.isEmpty
+        ? const ['']
+        : <String>[for (final s in rawSwipes) '$s'];
+    final rawReasoning = (json['reasoningSwipes'] as List?) ?? const [];
+    return BookChatMessage(
+      id: '${json['id'] ?? ''}',
+      bookId: '${json['bookId'] ?? ''}',
+      chapterId: '${json['chapterId'] ?? ''}',
+      chapterTitle: '${json['chapterTitle'] ?? ''}',
+      seq: (json['seq'] as num?)?.toInt() ?? 0,
+      role: '${json['role'] ?? 'user'}',
+      swipes: swipes,
+      swipeIndex: (json['swipeIndex'] as num?)?.toInt() ?? 0,
+      reasoningSwipes: <String>[for (final r in rawReasoning) '$r'],
+      model: '${json['model'] ?? ''}',
+      promptTokens: (json['promptTokens'] as num?)?.toInt() ?? 0,
+      completionTokens: (json['completionTokens'] as num?)?.toInt() ?? 0,
+      cachedTokens: (json['cachedTokens'] as num?)?.toInt() ?? 0,
+      systemSent: '${json['systemSent'] ?? ''}',
+      userSent: '${json['userSent'] ?? ''}',
+      interrupted: json['interrupted'] == true,
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

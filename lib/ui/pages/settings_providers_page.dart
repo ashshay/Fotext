@@ -10,8 +10,10 @@ import '../../data/provider_vault.dart';
 import '../../data/settings.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
 import '../widgets/model_picker.dart';
+import '../widgets/model_switch_pill.dart';
 import '../widgets/thinking_level_selector.dart';
 
 /// AI 服务商中心：24 家开箱即用的直连渠道、三路任务分工、连通性测速。
@@ -24,34 +26,6 @@ class SettingsProvidersPage extends StatefulWidget {
 
 class _SettingsProvidersPageState extends State<SettingsProvidersPage> {
   bool _busy = false;
-
-  Future<void> _pickRoute(
-    String title,
-    String current,
-    void Function(String) onPick,
-  ) async {
-    final vault = context.read<ProviderVault>();
-    final options = vault.routeOptions;
-    if (options.isEmpty) {
-      showFrostedToast(context, '先给至少一家服务商填上 API Key');
-      return;
-    }
-    final picked = await showFrostedChoices<String>(
-      context,
-      title: title,
-      choices: [
-        for (final option in options)
-          FrostedChoice(
-            value: option.route,
-            label: option.model,
-            subtitle: option.provider,
-            selected: option.route == current,
-          ),
-      ],
-    );
-    if (picked == null) return;
-    onPick(picked);
-  }
 
   Future<void> _edit(ProviderConfig provider) async {
     await showFloatingDialog<void>(
@@ -135,61 +109,20 @@ class _SettingsProvidersPageState extends State<SettingsProvidersPage> {
               ),
             ),
           ),
-          const FrostedSectionTitle('四路任务分工'),
+          const FrostedSectionTitle('按任务分选模型（留空自动跟随）'),
           FrostedSettingsGroup(
             children: [
-              FrostedListRow(
-                title: const Text('正文续写 / 润色'),
-                subtitle: Text(
-                  _routeLabel(vault, route.text) ?? '还没选：重文笔语感的模型放这里',
+              for (final slot in ModelRouteSlot.values)
+                FrostedListRow(
+                  title: Text(slot.label),
+                  subtitle: Text(
+                    _slotSubtitle(vault, route, slot),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: const GlyphIcon(Glyphs.chevronForward, size: 16),
+                  onPressed: () => showModelRouteSheet(context, slot),
                 ),
-                trailing: const GlyphIcon(Glyphs.chevronForward, size: 16),
-                onPressed: () => _pickRoute(
-                  '正文模型',
-                  route.text,
-                  (value) =>
-                      settings.setModelRoute(route.copyWith(text: value)),
-                ),
-              ),
-              FrostedListRow(
-                title: const Text('剧情推演 / 大纲'),
-                subtitle: Text(
-                  _routeLabel(vault, route.reasoning) ?? '还没选：带思维链的推理模型放这里',
-                ),
-                trailing: const GlyphIcon(Glyphs.chevronForward, size: 16),
-                onPressed: () => _pickRoute(
-                  '推理模型',
-                  route.reasoning,
-                  (value) =>
-                      settings.setModelRoute(route.copyWith(reasoning: value)),
-                ),
-              ),
-              FrostedListRow(
-                title: const Text('后台摘要 / 人设'),
-                subtitle: Text(
-                  _routeLabel(vault, route.summary) ?? '还没选：便宜极速的小模型放这里',
-                ),
-                trailing: const GlyphIcon(Glyphs.chevronForward, size: 16),
-                onPressed: () => _pickRoute(
-                  '摘要模型',
-                  route.summary,
-                  (value) =>
-                      settings.setModelRoute(route.copyWith(summary: value)),
-                ),
-              ),
-              FrostedListRow(
-                title: const Text('酒馆角色扮演'),
-                subtitle: Text(
-                  _routeLabel(vault, route.tavern) ?? '留空时自动沿用「正文续写」模型',
-                ),
-                trailing: const GlyphIcon(Glyphs.chevronForward, size: 16),
-                onPressed: () => _pickRoute(
-                  '酒馆模型',
-                  route.tavern,
-                  (value) =>
-                      settings.setModelRoute(route.copyWith(tavern: value)),
-                ),
-              ),
             ],
           ),
           const FrostedSectionTitle('模型思考强度'),
@@ -218,6 +151,79 @@ class _SettingsProvidersPageState extends State<SettingsProvidersPage> {
               ],
             ),
           ),
+          const FrostedSectionTitle('生成方式与稳定性'),
+          FrostedSettingsGroup(
+            children: [
+              FrostedListRow(
+                title: const Text('非流式接收'),
+                subtitle: const Text('等待完整回复后一次显示，适合不稳定代理或不支持 SSE 的中转'),
+                trailing: Switch(
+                  value: settings.aiNonStreaming,
+                  onChanged: settings.setAiNonStreaming,
+                ),
+              ),
+              FrostedListRow(
+                title: const Text('自动抗截断续写'),
+                subtitle: const Text('输出达长度上限或异常断流时自动无缝续接（最多 2 轮）'),
+                trailing: Switch(
+                  value: settings.aiAutoContinue,
+                  onChanged: settings.setAiAutoContinue,
+                ),
+              ),
+              FrostedListRow(
+                title: const Text('生成正文前静默生成梗概'),
+                subtitle: const Text('先用章节梗概模型总结并写入，失败时弹窗三选一（重试 / 用已有 / 取消）'),
+                trailing: Switch(
+                  value: settings.autoSummaryBeforeWrite,
+                  onChanged: settings.setAutoSummaryBeforeWrite,
+                ),
+              ),
+              FrostedListRow(
+                title: const Text('尾部衔接上一章'),
+                subtitle: Text(
+                  settings.useTailAnchor
+                      ? '仅作当轮前情参考带上上一章末尾 ${settings.tailAnchorParagraphs} 段，不写入稳定前缀'
+                      : '已关闭；写作时不自动附带上一章末尾段落',
+                ),
+                trailing: Switch(
+                  value: settings.useTailAnchor,
+                  onChanged: settings.setUseTailAnchor,
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '尾部衔接段数',
+                            style: AppTextStyle.footnote.of(context),
+                          ),
+                        ),
+                        Text(
+                          '${settings.tailAnchorParagraphs} 段',
+                          style: AppTextStyle.caption1
+                              .of(context)
+                              .copyWith(color: context.inkSecondary),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: settings.tailAnchorParagraphs.toDouble(),
+                      min: 1,
+                      max: 20,
+                      divisions: 19,
+                      onChanged: (v) =>
+                          settings.setTailAnchorParagraphs(v.round()),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
           for (final group in ProviderGroup.values) ...[
             if (vault.ofGroup(group).isNotEmpty) ...[
               FrostedSectionTitle(group.label),
@@ -237,6 +243,24 @@ class _SettingsProvidersPageState extends State<SettingsProvidersPage> {
         ],
       ),
     );
+  }
+
+  String _slotSubtitle(
+    ProviderVault vault,
+    ModelRoute route,
+    ModelRouteSlot slot,
+  ) {
+    final raw = route.rawFor(slot);
+    if (raw.isNotEmpty) {
+      return _routeLabel(vault, raw) ?? raw;
+    }
+    final source = route.fallbackSourceFor(slot);
+    final effective = route.effectiveFor(slot);
+    if (source != null && effective.isNotEmpty) {
+      final label = _routeLabel(vault, effective) ?? effective;
+      return '跟随${source.label}（$label）';
+    }
+    return slot.description;
   }
 
   String? _routeLabel(ProviderVault vault, String route) {
@@ -339,6 +363,21 @@ class _ProviderEditorState extends State<_ProviderEditor> {
   late bool _enabled = widget.provider.enabled;
   bool _saving = false;
   bool _fetching = false;
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    // 仅自动暂存非敏感的 Base URL 与模型清单，不将 API Key 写入草稿存储。
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'provider:${widget.provider.id}',
+      fields: {'base': _base, 'models': _models},
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   /// 按输入框里现在的 key 与 baseUrl 去 `/models` 拉一次模型清单。
   ///
@@ -382,6 +421,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
           updatedAt: DateTime.now().millisecondsSinceEpoch,
         ),
       );
+      _draft.commitBaseline();
       if (!mounted) return;
       setState(() {});
       widget.onSaved();
@@ -402,6 +442,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
 
   @override
   void dispose() {
+    _draft.dispose();
     _key.dispose();
     _base.dispose();
     _models.dispose();
@@ -427,6 +468,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
         updatedAt: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    _draft.clearAndDetach();
     if (!mounted) return;
     widget.onSaved();
     Navigator.of(context).pop();
@@ -440,7 +482,10 @@ class _ProviderEditorState extends State<_ProviderEditor> {
       hasFields: true,
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () {
+            _draft.clearAndDetach();
+            Navigator.of(context).pop();
+          },
           child: const Text('取消'),
         ),
         TextButton(
@@ -468,6 +513,15 @@ class _ProviderEditorState extends State<_ProviderEditor> {
             ),
           ],
           const SizedBox(height: 12),
+          if (_draft.restored) ...[
+            DraftRestoredBanner(
+              onRestore: () {
+                _draft.restoreBaseline();
+                if (mounted) setState(() {});
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
           TextField(
             controller: _key,
             obscureText: true,

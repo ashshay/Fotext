@@ -421,14 +421,35 @@ void _writeMarkdownChapter(StringBuffer buffer, Chapter chapter) {
 /// 导出为合集 TXT（卷标题居中一行，章标题一行，正文按 [paragraphIndent] 决定是否缩进）。
 ///
 /// 卷标题按显示宽度居中（汉字算两格），章标题独占一行，正文段首默认补两个全角空格。
+/// [includeBookInfo] 为真时在文件开头写入书名、作者（如有）与简介（如有）。
 /// 输出是给人读的纯文本，回读靠 [parseNovelText] 的 `第X章` / `#` 规则。
 String exportPlainText(
   Book book,
   List<Volume> volumes,
   List<Chapter> chapters, {
   bool paragraphIndent = true,
+  bool includeBookInfo = false,
 }) {
   final buffer = StringBuffer();
+  if (includeBookInfo) {
+    buffer
+      ..write(_titleOr(book.title, '未命名作品'))
+      ..write('\n');
+    final author = book.author.trim();
+    if (author.isNotEmpty) {
+      buffer
+        ..write('作者：$author')
+        ..write('\n');
+    }
+    final synopsis = book.synopsis.trim();
+    if (synopsis.isNotEmpty) {
+      buffer
+        ..write('\n')
+        ..write(synopsis)
+        ..write('\n');
+    }
+    buffer.write('\n====================\n\n');
+  }
   final byVolume = <String, List<Chapter>>{};
   for (final chapter in chapters) {
     byVolume.putIfAbsent(chapter.volumeId, () => <Chapter>[]).add(chapter);

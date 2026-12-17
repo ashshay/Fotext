@@ -275,33 +275,31 @@ String excerptChapterForEdit(
   return (system: sys.toString().trim(), userMessage: user.toString().trim());
 }
 
-/// 挑选「摘要 / 标题」路由：优先后台摘要路由，次选正文、推理、酒馆路由。
-String resolveChapterUtilityRoute(FotextSettings settings) {
-  final r = settings.modelRoute;
-  if (r.summary.trim().isNotEmpty) return r.summary.trim();
-  if (r.text.trim().isNotEmpty) return r.text.trim();
-  if (r.reasoning.trim().isNotEmpty) return r.reasoning.trim();
-  if (r.tavern.trim().isNotEmpty) return r.tavern.trim();
-  return '';
-}
+/// 挑选「梗概 / 标题」工具路由：按 [slot] 沿槽位回退链解析。
+String resolveChapterUtilityRoute(
+  FotextSettings settings, {
+  ModelRouteSlot slot = ModelRouteSlot.summary,
+}) => settings.modelRoute.effectiveFor(slot);
 
-/// 轻量流式工具调用：供 AI 生成标题 / AI 总结章节梗概弹层复用。
+/// 轻量流式/非流式工具调用：供 AI 生成标题 / AI 总结章节梗概弹层与写前静默梗概复用。
 Future<({String text, String reasoning, String error, String warning})>
 runChapterUtilityStream({
   required LlmClient llm,
   required FotextSettings settings,
   required String system,
   required String userMessage,
+  ModelRouteSlot slot = ModelRouteSlot.summary,
   double temperature = 0.65,
   LlmCancelToken? cancelToken,
+  Duration idleTimeout = defaultLlmIdleTimeout,
   void Function(String body, String reasoning)? onDelta,
 }) async {
-  final route = resolveChapterUtilityRoute(settings);
+  final route = resolveChapterUtilityRoute(settings, slot: slot);
   if (route.isEmpty) {
     return (
       text: '',
       reasoning: '',
-      error: '还没有配置 AI 模型：请前往「我的 → AI 服务商与模型」填写 API Key',
+      error: '还没有配置${slot.label}：请前往「我的 → AI 服务商与模型」填写 API Key',
       warning: '',
     );
   }
@@ -310,22 +308,32 @@ runChapterUtilityStream({
   final rawReason = StringBuffer();
   var usage = const LlmChunk();
   var error = '';
+  final token = cancelToken ?? LlmCancelToken();
+  var timedOut = false;
 
   try {
-    await for (final chunk in llm.streamRoute(
-      route,
-      (provider, model) => LlmRequest(
-        provider: provider,
-        model: model,
-        system: system,
-        messages: [LlmMessage(LlmRole.user, userMessage)],
-        temperature: temperature,
-        maxTokens: settings.maxTokens > 0 ? settings.maxTokens : null,
-        thinkingLevel: settings.thinkingLevel,
-        sampling: const LlmSamplingParams(geminiSafetyOff: true),
+    final stream = watchStreamIdleTimeout(
+      llm.streamRoute(
+        route,
+        (provider, model) => LlmRequest(
+          provider: provider,
+          model: model,
+          system: system,
+          messages: [LlmMessage(LlmRole.user, userMessage)],
+          temperature: temperature,
+          maxTokens: settings.maxTokens > 0 ? settings.maxTokens : null,
+          thinkingLevel: settings.thinkingLevel,
+          sampling: const LlmSamplingParams(geminiSafetyOff: true),
+          stream: !settings.aiNonStreaming,
+        ),
+        cancelToken: token,
       ),
-    )) {
-      if (cancelToken?.isCancelled ?? false) break;
+      timeout: idleTimeout,
+      cancelToken: token,
+      onTimeout: () => timedOut = true,
+    );
+    await for (final chunk in stream) {
+      if (token.isCancelled && !timedOut) break;
       if (chunk.error != null) {
         error = chunk.error!;
         usage = usage.merge(chunk);
@@ -351,7 +359,7 @@ runChapterUtilityStream({
   );
   final body = finalSplit.body.trim();
   final reason = _joinNonEmpty(rawReason.toString(), finalSplit.thinking);
-  final cancelled = cancelToken?.isCancelled ?? false;
+  final cancelled = token.isCancelled && !timedOut;
   var warning = '';
   if (!cancelled && error.isEmpty) {
     warning = usage.abnormalFinishWarning;

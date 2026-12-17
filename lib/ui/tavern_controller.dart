@@ -9,6 +9,7 @@ import '../core/st/macro_engine.dart';
 import '../core/st/prompt_assembler.dart';
 import '../core/st/regex_pipeline.dart';
 import '../core/st/slash_commands.dart';
+import '../data/draft_store.dart';
 import '../data/models.dart';
 import '../data/settings.dart';
 import '../data/st_models.dart';
@@ -21,11 +22,13 @@ class TavernChatController extends ChangeNotifier {
     required this.repo,
     required this.llm,
     required this.settings,
+    this.idleTimeout = defaultLlmIdleTimeout,
   });
 
   final TavernRepo repo;
   final LlmClient llm;
   final FotextSettings settings;
+  final Duration idleTimeout;
 
   StChat? _chat;
   StCharacter? _character;
@@ -46,6 +49,8 @@ class TavernChatController extends ChangeNotifier {
   String _toastMessage = '';
   String _activeExpressionPath = '';
   LlmChunk _lastUsage = const LlmChunk();
+  GenerationCheckpoint? _pendingCheckpoint;
+  DateTime _lastCheckpointAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   StChat? get chat => _chat;
   StCharacter? get character => _character;
@@ -63,6 +68,7 @@ class TavernChatController extends ChangeNotifier {
   String get error => _error;
   String get activeExpressionPath => _activeExpressionPath;
   LlmChunk get lastUsage => _lastUsage;
+  GenerationCheckpoint? get pendingCheckpoint => _pendingCheckpoint;
 
   bool get isGroup => _group != null;
 
@@ -118,6 +124,7 @@ class TavernChatController extends ChangeNotifier {
       globalId: settings.tavernPresetId,
     );
     _messages = await repo.messages(chat.id);
+    _pendingCheckpoint = settings.drafts.readCheckpoint('tavern:${chat.id}');
     _regexScripts = await repo.activeRegexFor(_character?.id ?? '');
     _quickReplies = (await repo.quickReplies())
         .where((q) => q.enabled)
@@ -390,21 +397,56 @@ class TavernChatController extends ChangeNotifier {
     final textBuf = StringBuffer();
     final reasonBuf = StringBuffer();
     var usage = const LlmChunk();
+    final ckptScope = 'tavern:${chat.id}';
+    _pendingCheckpoint = null;
+    var timedOut = false;
+
+    void maybeCheckpoint(String body, String reasoning, {bool force = false}) {
+      if (body.trim().isEmpty && reasoning.trim().isEmpty) return;
+      final nowTs = DateTime.now();
+      if (!force &&
+          nowTs.difference(_lastCheckpointAt) <
+              const Duration(milliseconds: 500)) {
+        return;
+      }
+      _lastCheckpointAt = nowTs;
+      unawaited(
+        settings.drafts.saveCheckpoint(
+          GenerationCheckpoint(
+            scopeKey: ckptScope,
+            kind: 'tavern',
+            text: body,
+            reasoning: reasoning,
+            model: RouteTarget.parse(route)?.model ?? route,
+            interrupted: true,
+            updatedAt: nowTs.millisecondsSinceEpoch,
+          ),
+        ),
+      );
+    }
 
     try {
-      await for (final chunk in llm.streamRoute(
-        route,
-        (provider, model) => LlmRequest(
-          provider: provider,
-          model: model,
-          messages: assembled.messages,
-          maxTokens: _preset.maxTokens > 0 ? _preset.maxTokens : null,
-          thinkingLevel: settings.thinkingLevel,
-          sampling: _preset.sampling,
-          postProcessing: _preset.postProcessing,
+      final stream = watchStreamIdleTimeout(
+        llm.streamRoute(
+          route,
+          (provider, model) => LlmRequest(
+            provider: provider,
+            model: model,
+            messages: assembled.messages,
+            maxTokens: _preset.maxTokens > 0 ? _preset.maxTokens : null,
+            thinkingLevel: settings.thinkingLevel,
+            sampling: _preset.sampling,
+            postProcessing: _preset.postProcessing,
+            stream: !settings.aiNonStreaming,
+          ),
+          cancelToken: cancel,
         ),
-      )) {
-        if (cancel.isCancelled) break;
+        timeout: idleTimeout,
+        cancelToken: cancel,
+        onTimeout: () => timedOut = true,
+      );
+      await for (final chunk in stream) {
+        if (cancel.isCancelled && !timedOut) break;
         if (chunk.error != null) {
           _error = chunk.error!;
           break;
@@ -428,6 +470,7 @@ class TavernChatController extends ChangeNotifier {
         _messages = [
           for (final m in _messages) m.id == targetMsg.id ? targetMsg : m,
         ];
+        maybeCheckpoint(split.body, combinedReason);
         notifyListeners();
       }
     } on Object catch (err) {
@@ -454,11 +497,18 @@ class TavernChatController extends ChangeNotifier {
       depth: 0,
     );
 
-    if (finalText.trim().isEmpty &&
-        _error.isNotEmpty &&
-        appendSwipeTo == null) {
-      // 失败且完全无输出时撤掉空占位楼层，方便用户重试。
-      _messages = _messages.where((m) => m.id != targetMsg.id).toList();
+    unawaited(settings.drafts.removeCheckpoint(ckptScope));
+    final hasAnyOutput =
+        finalText.trim().isNotEmpty || finalReason.trim().isNotEmpty;
+    if (!hasAnyOutput && (_error.isNotEmpty || cancel.isCancelled)) {
+      if (appendSwipeTo != null) {
+        // 重新生成失败/中止且无输出时保留原有效版本，不留下空白候选。
+        _messages = [
+          for (final m in _messages) m.id == appendSwipeTo.id ? appendSwipeTo : m,
+        ];
+      } else {
+        _messages = _messages.where((m) => m.id != targetMsg.id).toList();
+      }
     } else {
       targetMsg = targetMsg
           .withActiveText(finalText, reasoning: finalReason)
@@ -550,19 +600,28 @@ class TavernChatController extends ChangeNotifier {
     var target = last;
 
     try {
-      await for (final chunk in llm.streamRoute(
-        route,
-        (provider, model) => LlmRequest(
-          provider: provider,
-          model: model,
-          messages: assembled.messages,
-          maxTokens: _preset.maxTokens > 0 ? _preset.maxTokens : null,
-          thinkingLevel: settings.thinkingLevel,
-          sampling: _preset.sampling,
-          postProcessing: _preset.postProcessing,
+      var timedOut = false;
+      final stream = watchStreamIdleTimeout(
+        llm.streamRoute(
+          route,
+          (provider, model) => LlmRequest(
+            provider: provider,
+            model: model,
+            messages: assembled.messages,
+            maxTokens: _preset.maxTokens > 0 ? _preset.maxTokens : null,
+            thinkingLevel: settings.thinkingLevel,
+            sampling: _preset.sampling,
+            postProcessing: _preset.postProcessing,
+            stream: !settings.aiNonStreaming,
+          ),
+          cancelToken: cancel,
         ),
-      )) {
-        if (cancel.isCancelled) break;
+        timeout: idleTimeout,
+        cancelToken: cancel,
+        onTimeout: () => timedOut = true,
+      );
+      await for (final chunk in stream) {
+        if (cancel.isCancelled && !timedOut) break;
         if (chunk.error != null) {
           _error = chunk.error!;
           break;
@@ -642,21 +701,30 @@ class TavernChatController extends ChangeNotifier {
 
     final out = StringBuffer();
     try {
-      await for (final chunk in llm.streamRoute(
-        route,
-        (provider, model) => LlmRequest(
-          provider: provider,
-          model: model,
-          messages: assembled.messages,
-          maxTokens: _preset.maxTokens > 0
-              ? _preset.maxTokens.clamp(256, 2048)
-              : null,
-          thinkingLevel: settings.thinkingLevel,
-          sampling: _preset.sampling,
-          postProcessing: _preset.postProcessing,
+      var timedOut = false;
+      final stream = watchStreamIdleTimeout(
+        llm.streamRoute(
+          route,
+          (provider, model) => LlmRequest(
+            provider: provider,
+            model: model,
+            messages: assembled.messages,
+            maxTokens: _preset.maxTokens > 0
+                ? _preset.maxTokens.clamp(256, 2048)
+                : null,
+            thinkingLevel: settings.thinkingLevel,
+            sampling: _preset.sampling,
+            postProcessing: _preset.postProcessing,
+            stream: !settings.aiNonStreaming,
+          ),
+          cancelToken: cancel,
         ),
-      )) {
-        if (cancel.isCancelled) break;
+        timeout: idleTimeout,
+        cancelToken: cancel,
+        onTimeout: () => timedOut = true,
+      );
+      await for (final chunk in stream) {
+        if (cancel.isCancelled && !timedOut) break;
         if (chunk.error != null) {
           _error = chunk.error!;
           break;
@@ -767,15 +835,54 @@ class TavernChatController extends ChangeNotifier {
     return forked;
   }
 
-  /// 长对话滚动摘要（优先走 `modelRoute.summary`，未配时回退酒馆主力模型）。
+  /// 把意外中断遗留的本地检查点恢复为一条助手楼层（不重调模型）。
+  Future<void> restoreCheckpoint() async {
+    final chat = _chat;
+    final ckpt = _pendingCheckpoint;
+    if (chat == null || ckpt == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final speaker = _character;
+    final msg = StMessage(
+      id: newId('msg'),
+      chatId: chat.id,
+      seq: _nextSeq(),
+      role: LlmRole.assistant,
+      speakerName: speaker?.effectiveName ?? '角色',
+      speakerCharId: speaker?.id ?? '',
+      swipes: [ckpt.text],
+      swipeIndex: 0,
+      reasoningSwipes: [ckpt.reasoning],
+      tokenCount: estimateTokens(ckpt.text),
+      createdAt: now,
+      updatedAt: now,
+    );
+    await repo.saveMessage(msg);
+    await settings.drafts.removeCheckpoint('tavern:${chat.id}');
+    _messages = [..._messages, msg];
+    _pendingCheckpoint = null;
+    await _syncChatCount();
+    _emitToast('已恢复上次未完成的回复草稿');
+    notifyListeners();
+  }
+
+  Future<void> discardCheckpoint() async {
+    final chat = _chat;
+    _pendingCheckpoint = null;
+    if (chat != null) {
+      await settings.drafts.removeCheckpoint('tavern:${chat.id}');
+    }
+    notifyListeners();
+  }
+
+  /// 长对话滚动摘要（走独立的 `ModelRouteSlot.tavernSummary`，留空自动回退梗概 / 酒馆模型）。
   Future<void> summarizeChat({bool silent = false}) async {
     final chat = _chat;
     if (chat == null) return;
-    final route = settings.modelRoute.summary.isNotEmpty
-        ? settings.modelRoute.summary
-        : settings.modelRoute.effectiveTavern;
+    final route = settings.modelRoute.effectiveFor(
+      ModelRouteSlot.tavernSummary,
+    );
     if (route.isEmpty) {
-      if (!silent) _emitToast('请先配置摘要或酒馆模型');
+      if (!silent) _emitToast('请先配置酒馆摘要或酒馆模型');
       return;
     }
     final transcript = [
@@ -787,24 +894,35 @@ class TavernChatController extends ChangeNotifier {
 
     try {
       final buffer = StringBuffer();
-      await for (final chunk in llm.streamRoute(
-        route,
-        (provider, model) => LlmRequest(
-          provider: provider,
-          model: model,
-          system:
-              '请将下面的角色扮演对话提炼成客观、精炼的前情记忆摘要（300–600 字中文）：'
-              '保留关键事件、人物关系变化、承诺、物品与当前场景位置，不要遗漏未解伏笔。',
-          messages: [
-            if (chat.summary.trim().isNotEmpty)
-              LlmMessage(LlmRole.user, '已有前情摘要：\n${chat.summary}'),
-            LlmMessage(LlmRole.user, '对话记录：\n$transcript'),
-          ],
-          maxTokens: 1024,
-          temperature: 0.3,
-          thinkingLevel: settings.thinkingLevel,
+      final cancel = LlmCancelToken();
+      var timedOut = false;
+      final stream = watchStreamIdleTimeout(
+        llm.streamRoute(
+          route,
+          (provider, model) => LlmRequest(
+            provider: provider,
+            model: model,
+            system:
+                '请将下面的角色扮演对话提炼成客观、精炼的前情记忆摘要（300–600 字中文）：'
+                '保留关键事件、人物关系变化、承诺、物品与当前场景位置，不要遗漏未解伏笔。',
+            messages: [
+              if (chat.summary.trim().isNotEmpty)
+                LlmMessage(LlmRole.user, '已有前情摘要：\n${chat.summary}'),
+              LlmMessage(LlmRole.user, '对话记录：\n$transcript'),
+            ],
+            maxTokens: 1024,
+            temperature: 0.3,
+            thinkingLevel: settings.thinkingLevel,
+            stream: !settings.aiNonStreaming,
+          ),
+          cancelToken: cancel,
         ),
-      )) {
+        timeout: idleTimeout,
+        cancelToken: cancel,
+        onTimeout: () => timedOut = true,
+      );
+      await for (final chunk in stream) {
+        if (cancel.isCancelled && !timedOut) break;
         if (chunk.error != null) {
           if (!silent) _emitToast('摘要失败：${chunk.error}');
           return;

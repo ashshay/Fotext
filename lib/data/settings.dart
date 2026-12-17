@@ -5,6 +5,7 @@ import 'package:prism_ui/prism_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/llm/provider_models.dart';
+import 'draft_store.dart';
 
 /// 特殊强调色值：跟随色相缓慢循环（TiebaFrosted 同款）。
 const int accentHueCycle = -1;
@@ -64,9 +65,13 @@ enum BodyFont {
 class FotextSettings extends ChangeNotifier {
   FotextSettings(this._prefs) {
     _load();
+    drafts = TextDraftStore(_prefs, enabled: autoSaveDrafts);
   }
 
   final SharedPreferences _prefs;
+
+  /// 全局文本框输入草稿仓库：保护未保存的表单、弹层与聊天输入框内容。
+  late final TextDraftStore drafts;
 
   static const _p = 'fotext.';
 
@@ -116,6 +121,9 @@ class FotextSettings extends ChangeNotifier {
   /// 防抖落盘间隔（毫秒）。
   int autoSaveMs = 1200;
 
+  /// 自动保存各类文本框中尚未提交的输入草稿（弹层误关 / 切后台后自动恢复）。
+  bool autoSaveDrafts = true;
+
   /// 自动快照间隔（分钟），0 = 关闭。
   int snapshotMinutes = 5;
 
@@ -156,6 +164,24 @@ class FotextSettings extends ChangeNotifier {
 
   /// 发往模型时的思考强度：自动沿用任务 / 预设默认，其余档位显式覆盖。
   ThinkingLevel thinkingLevel = ThinkingLevel.auto;
+
+  /// 非流式接收：等待模型返回完整 JSON 响应后再显示（适合不稳定代理/中转）。
+  bool aiNonStreaming = false;
+
+  /// 自动抗截断：生成被长度截断或异常断流时，自动有限续写（最多 2 轮）。
+  bool aiAutoContinue = false;
+
+  /// 生成正文前先静默生成并写入本章梗概（失败时弹三选一：重试 / 用已有 / 取消）。
+  bool autoSummaryBeforeWrite = false;
+
+  /// 写作时携带上一章末尾若干自然段作为当轮衔接参考（不写入稳定系统前缀）。
+  bool useTailAnchor = true;
+
+  /// 尾部衔接带上的上一章末尾自然段数（1–20）。
+  int tailAnchorParagraphs = 2;
+
+  /// 已初始化的内置《使用说明书》版本号。
+  int manualRevision = 0;
 
   /// 长篇小说写作的自定义全局系统提示词（留空则使用内置默认创作守则）。
   String writingSystemPrompt = '';
@@ -260,6 +286,7 @@ class FotextSettings extends ChangeNotifier {
     }
 
     autoSaveMs = (prefs.getInt('${_p}autoSaveMs') ?? 1200).clamp(400, 5000);
+    autoSaveDrafts = prefs.getBool('${_p}autoSaveDrafts') ?? true;
     snapshotMinutes = (prefs.getInt('${_p}snapshotMinutes') ?? 5).clamp(0, 60);
     defaultDailyGoal = (prefs.getInt('${_p}defaultDailyGoal') ?? 2000).clamp(
       100,
@@ -297,6 +324,14 @@ class FotextSettings extends ChangeNotifier {
     anchorChars = (prefs.getInt('${_p}anchorChars') ?? 800).clamp(0, 4000);
     autoSummary = prefs.getBool('${_p}autoSummary') ?? false;
     thinkingLevel = ThinkingLevel.parse(prefs.getString('${_p}thinkingLevel'));
+    aiNonStreaming = prefs.getBool('${_p}aiNonStreaming') ?? false;
+    aiAutoContinue = prefs.getBool('${_p}aiAutoContinue') ?? false;
+    autoSummaryBeforeWrite =
+        prefs.getBool('${_p}autoSummaryBeforeWrite') ?? false;
+    useTailAnchor = prefs.getBool('${_p}useTailAnchor') ?? true;
+    tailAnchorParagraphs = (prefs.getInt('${_p}tailAnchorParagraphs') ?? 2)
+        .clamp(1, 20);
+    manualRevision = prefs.getInt('${_p}manualRevision') ?? 0;
     writingSystemPrompt = prefs.getString('${_p}writingSystemPrompt') ?? '';
 
     lastBackupAt = prefs.getInt('${_p}lastBackupAt') ?? 0;
@@ -470,6 +505,11 @@ class FotextSettings extends ChangeNotifier {
     _update(() => autoSaveMs = v, () => _prefs.setInt('${_p}autoSaveMs', v));
   }
 
+  void setAutoSaveDrafts(bool value) => _update(() {
+    autoSaveDrafts = value;
+    drafts.enabled = value;
+  }, () => _prefs.setBool('${_p}autoSaveDrafts', value));
+
   void setSnapshotMinutes(int value) {
     final v = value.clamp(0, 60);
     _update(
@@ -556,6 +596,39 @@ class FotextSettings extends ChangeNotifier {
   void setThinkingLevel(ThinkingLevel value) => _update(
     () => thinkingLevel = value,
     () => _prefs.setString('${_p}thinkingLevel', value.name),
+  );
+
+  void setAiNonStreaming(bool value) => _update(
+    () => aiNonStreaming = value,
+    () => _prefs.setBool('${_p}aiNonStreaming', value),
+  );
+
+  void setAiAutoContinue(bool value) => _update(
+    () => aiAutoContinue = value,
+    () => _prefs.setBool('${_p}aiAutoContinue', value),
+  );
+
+  void setAutoSummaryBeforeWrite(bool value) => _update(
+    () => autoSummaryBeforeWrite = value,
+    () => _prefs.setBool('${_p}autoSummaryBeforeWrite', value),
+  );
+
+  void setUseTailAnchor(bool value) => _update(
+    () => useTailAnchor = value,
+    () => _prefs.setBool('${_p}useTailAnchor', value),
+  );
+
+  void setTailAnchorParagraphs(int value) {
+    final v = value.clamp(1, 20);
+    _update(
+      () => tailAnchorParagraphs = v,
+      () => _prefs.setInt('${_p}tailAnchorParagraphs', v),
+    );
+  }
+
+  void setManualRevision(int value) => _update(
+    () => manualRevision = value,
+    () => _prefs.setInt('${_p}manualRevision', value),
   );
 
   void setWritingSystemPrompt(String value) => _update(

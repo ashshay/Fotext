@@ -10,6 +10,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/book_export.dart';
 import '../../core/novel_format.dart';
 import '../../data/book_repo.dart';
 import '../../data/models.dart';
@@ -20,6 +21,7 @@ import '../../data/store.dart';
 import '../../data/tavern_repo.dart';
 import '../chrome.dart';
 import '../theme.dart';
+import '../widgets/book_export_sheet.dart';
 import '../widgets/common.dart';
 import '../widgets/glyphs.dart';
 
@@ -106,53 +108,41 @@ class _SettingsDataPageState extends State<SettingsDataPage> {
     }
   }
 
-  Future<void> _export({required bool markdown}) async {
-    final books = await context.read<BookRepo>().books();
+  Future<void> _export({
+    BookExportFormat format = BookExportFormat.txt,
+  }) async {
+    final repo = context.read<BookRepo>();
+    final books = await repo.books();
     if (!mounted) return;
     if (books.isEmpty) {
       showFrostedToast(context, '书架还是空的');
       return;
     }
-    final picked = await showFrostedChoices<String>(
-      context,
-      title: markdown ? '导出为分章 Markdown' : '导出为合集 TXT',
-      choices: [
-        for (final book in books)
-          FrostedChoice(value: book.id, label: book.title),
-      ],
-    );
-    if (picked == null || !mounted) return;
-    setState(() => _busy = true);
-    try {
-      final repo = context.read<BookRepo>();
-      final workspace = await repo.workspace(picked);
-      if (workspace == null) return;
-      final content = markdown
-          ? exportMarkdown(
-              workspace.book,
-              workspace.volumes,
-              workspace.chapters,
-            )
-          : exportPlainText(
-              workspace.book,
-              workspace.volumes,
-              workspace.chapters,
-            );
-      final name = '${workspace.book.title}.${markdown ? 'md' : 'txt'}';
-      final path = await FilePicker.platform.saveFile(
-        dialogTitle: '导出到',
-        fileName: name,
-        bytes: Uint8List.fromList(utf8.encode(content)),
+    final String? picked;
+    if (books.length == 1) {
+      picked = books.first.id;
+    } else {
+      picked = await showFrostedChoices<String>(
+        context,
+        title: '选择要导出的书籍',
+        choices: [
+          for (final book in books)
+            FrostedChoice(
+              value: book.id,
+              label: book.title,
+              subtitle: '${formatCount(book.wordCount)} 字',
+            ),
+        ],
       );
-      if (!mounted) return;
-      showFrostedToast(context, path == null ? '已取消导出' : '已导出：$path');
-    } on Object catch (error) {
-      if (mounted) {
-        showFrostedToast(context, cleanError(error), level: BannerLevel.error);
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
+    if (picked == null || !mounted) return;
+    final workspace = await repo.workspace(picked);
+    if (!mounted || workspace == null) return;
+    await showBookExportSheet(
+      context,
+      workspace: workspace,
+      initialFormat: format,
+    );
   }
 
   Future<void> _backup() async {
@@ -601,15 +591,27 @@ class _SettingsDataPageState extends State<SettingsDataPage> {
             children: [
               FrostedListRow(
                 title: const Text('分章 Markdown'),
-                subtitle: const Text('卷标题 #、章标题 ##，直接能贴进任何 Markdown 工具'),
+                subtitle: const Text('卷标题 #、章标题 ##，支持按卷导出与复制全文'),
                 trailing: const GlyphIcon(FrostedGlyphs.share, size: 17),
-                onPressed: _busy ? null : () => _export(markdown: true),
+                onPressed: _busy
+                    ? null
+                    : () => _export(format: BookExportFormat.markdown),
               ),
               FrostedListRow(
                 title: const Text('合集 TXT'),
-                subtitle: const Text('卷名居中、章节顺排，适合投稿与阅读器'),
+                subtitle: const Text('卷名居中、章节顺排，可选书名简介与首行缩进'),
                 trailing: const GlyphIcon(FrostedGlyphs.share, size: 17),
-                onPressed: _busy ? null : () => _export(markdown: false),
+                onPressed: _busy
+                    ? null
+                    : () => _export(format: BookExportFormat.txt),
+              ),
+              FrostedListRow(
+                title: const Text('分章打包 ZIP'),
+                subtitle: const Text('按分卷目录拆成每章独立 TXT / Markdown 文件'),
+                trailing: const GlyphIcon(FrostedGlyphs.share, size: 17),
+                onPressed: _busy
+                    ? null
+                    : () => _export(format: BookExportFormat.splitMarkdownZip),
               ),
               FrostedListRow(
                 title: const Text('全量 ZIP 备份'),
@@ -622,6 +624,50 @@ class _SettingsDataPageState extends State<SettingsDataPage> {
                 onPressed: _busy ? null : _backup,
               ),
             ],
+          ),
+          ListenableBuilder(
+            listenable: settings.drafts,
+            builder: (context, _) {
+              final count = settings.drafts.count;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const FrostedSectionTitle('本地草稿'),
+                  FrostedSettingsGroup(
+                    children: [
+                      FrostedListRow(
+                        title: const Text('清空暂存的输入草稿'),
+                        subtitle: Text(
+                          count == 0
+                              ? '当前没有未提交的文本框草稿'
+                              : '当前暂存 $count 条未提交草稿（不影响已保存的书稿与设定）',
+                        ),
+                        trailing: const GlyphIcon(
+                          FrostedGlyphs.delete,
+                          size: 17,
+                        ),
+                        onPressed: count == 0
+                            ? null
+                            : () async {
+                                final ok = await showFrostedConfirm(
+                                  context,
+                                  title: '清空 $count 条输入草稿？',
+                                  message: '仅删除尚未提交的文本框暂存草稿，不会影响已保存的章节与设定。',
+                                  confirmText: '清空',
+                                  destructive: true,
+                                );
+                                if (ok != true || !context.mounted) return;
+                                await settings.drafts.clearAll();
+                                if (context.mounted) {
+                                  showFrostedToast(context, '已清空全部暂存草稿');
+                                }
+                              },
+                      ),
+                    ],
+                  ),
+                ],
+              );
+            },
           ),
           const FrostedSectionTitle('同步'),
           FrostedSettingsGroup(

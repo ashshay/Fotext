@@ -22,6 +22,15 @@ class GeminiAdapter extends SseAdapterBase {
 
   @override
   Stream<LlmChunk> stream(LlmRequest request, {LlmCancelToken? cancelToken}) {
+    if (!request.stream) {
+      return postJson(
+        url: buildUrl(request),
+        body: buildBody(request),
+        headers: buildHeaders(request.provider, stream: false),
+        parseResponse: parseJsonResponse,
+        cancelToken: cancelToken,
+      );
+    }
     return postSse(
       url: buildUrl(request),
       body: buildBody(request),
@@ -47,20 +56,23 @@ class GeminiAdapter extends SseAdapterBase {
     }
     if (model.isEmpty) model = 'gemini-2.5-pro';
 
-    final query = <String, String>{'alt': 'sse'};
+    final query = <String, String>{if (request.stream) 'alt': 'sse'};
     final key = request.provider.apiKey.trim();
     if (key.isNotEmpty) query['key'] = key;
 
-    final uri = Uri.parse(
-      '$base/v1beta/models/$model:streamGenerateContent',
-    ).replace(queryParameters: query);
-    return uri.toString();
+    final action = request.stream ? 'streamGenerateContent' : 'generateContent';
+    final baseUri = Uri.parse('$base/v1beta/models/$model:$action');
+    return (query.isEmpty ? baseUri : baseUri.replace(queryParameters: query))
+        .toString();
   }
 
-  Map<String, String> buildHeaders(ProviderConfig provider) {
+  Map<String, String> buildHeaders(
+    ProviderConfig provider, {
+    bool stream = true,
+  }) {
     final headers = <String, String>{
       'content-type': 'application/json',
-      'accept': 'text/event-stream',
+      'accept': stream ? 'text/event-stream' : 'application/json',
     };
     final key = provider.apiKey.trim();
     if (key.isNotEmpty && !hasHeaderKey(provider.headers, 'x-goog-api-key')) {
@@ -313,6 +325,10 @@ class GeminiAdapter extends SseAdapterBase {
       cachedTokens: cached,
     );
   }
+
+  /// 解析非流式 `:generateContent` JSON 响应。
+  LlmChunk parseJsonResponse(Map<String, Object?> decoded) =>
+      parseLine(jsonEncode(decoded)) ?? const LlmChunk(done: true);
 
   /// `GET {baseUrl}/v1beta/models?pageSize=1000&key=…`，返回去掉 `models/` 前缀的模型 id。
   ///

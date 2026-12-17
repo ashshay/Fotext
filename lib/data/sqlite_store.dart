@@ -23,12 +23,15 @@ class SqliteStore implements FotextStore {
     final target = path ?? p.join(await getDatabasesPath(), 'fotext.db');
     final db = await openDatabase(
       target,
-      version: 3,
+      version: 4,
       onCreate: (db, version) async {
         for (final statement in _schema) {
           await db.execute(statement);
         }
         for (final statement in _schemaV2) {
+          await db.execute(statement);
+        }
+        for (final statement in _schemaV4) {
           await db.execute(statement);
         }
       },
@@ -42,6 +45,11 @@ class SqliteStore implements FotextStore {
           await db.execute(
             "ALTER TABLE books ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''",
           );
+        }
+        if (oldVersion < 4) {
+          for (final statement in _schemaV4) {
+            await db.execute(statement);
+          }
         }
       },
     );
@@ -234,6 +242,16 @@ class SqliteStore implements FotextStore {
     'CREATE INDEX IF NOT EXISTS idx_st_messages_chat ON st_messages(chat_id, seq)',
   ];
 
+  static const List<String> _schemaV4 = [
+    '''CREATE TABLE IF NOT EXISTS book_chat_messages(
+      id TEXT PRIMARY KEY,
+      book_id TEXT NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0,
+      body TEXT NOT NULL
+    )''',
+    'CREATE INDEX IF NOT EXISTS idx_book_chat_book ON book_chat_messages(book_id, seq)',
+  ];
+
   Future<bool> _tryCreateFts() async {
     try {
       await _db.execute(
@@ -305,6 +323,7 @@ class SqliteStore implements FotextStore {
       }
     }
     batch.delete('chapters', where: 'book_id = ?', whereArgs: [id]);
+    batch.delete('book_chat_messages', where: 'book_id = ?', whereArgs: [id]);
     await batch.commit(noResult: true);
   }
 
@@ -1189,5 +1208,52 @@ class SqliteStore implements FotextStore {
   @override
   Future<void> deleteStQuickReply(String id) async {
     await _db.delete('st_quick_replies', where: 'id = ?', whereArgs: [id]);
+  }
+
+  @override
+  Future<List<BookChatMessage>> bookChatMessages(String bookId) async {
+    final rows = await _db.query(
+      'book_chat_messages',
+      where: 'book_id = ?',
+      whereArgs: [bookId],
+      orderBy: 'seq ASC',
+    );
+    return [
+      for (final r in rows)
+        BookChatMessage.fromJson(_decodeObject('${r['body']}')),
+    ];
+  }
+
+  @override
+  Future<void> saveBookChatMessage(BookChatMessage message) async {
+    await _db.insert('book_chat_messages', {
+      'id': message.id,
+      'book_id': message.bookId,
+      'seq': message.seq,
+      'body': jsonEncode(message.toJson()),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  @override
+  Future<void> deleteBookChatMessage(String id) async {
+    await _db.delete('book_chat_messages', where: 'id = ?', whereArgs: [id]);
+  }
+
+  @override
+  Future<void> deleteBookChatMessagesFromSeq(String bookId, int fromSeq) async {
+    await _db.delete(
+      'book_chat_messages',
+      where: 'book_id = ? AND seq >= ?',
+      whereArgs: [bookId, fromSeq],
+    );
+  }
+
+  @override
+  Future<void> clearBookChat(String bookId) async {
+    await _db.delete(
+      'book_chat_messages',
+      where: 'book_id = ?',
+      whereArgs: [bookId],
+    );
   }
 }

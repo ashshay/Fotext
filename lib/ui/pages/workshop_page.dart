@@ -57,6 +57,7 @@ class _WorkshopPageState extends State<WorkshopPage> {
         context,
         title: '新建${_kind.label}',
         hint: '名字，例如：雨夜氛围描写',
+        draftKey: 'workshop:new_title:${_kind.name}',
       );
       if (title == null || title.trim().isEmpty || !mounted) return;
       final body = await showFrostedInputDialog(
@@ -64,6 +65,7 @@ class _WorkshopPageState extends State<WorkshopPage> {
         title: '内容',
         hint: _kind == PromptKind.skill ? '给 AI 的指令……' : '一段样章，让 AI 学这个调子……',
         multiline: true,
+        draftKey: 'workshop:new_body:${_kind.name}',
       );
       if (body == null || body.trim().isEmpty || !mounted) return;
       final repo = context.read<BookRepo>();
@@ -84,6 +86,7 @@ class _WorkshopPageState extends State<WorkshopPage> {
       title: card.title,
       initial: card.body,
       multiline: true,
+      draftKey: 'workshop:card:${card.id}',
     );
     if (body == null || body.trim().isEmpty || !mounted) return;
     final repo = context.read<BookRepo>();

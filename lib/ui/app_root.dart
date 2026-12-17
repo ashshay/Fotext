@@ -92,7 +92,12 @@ class _FotextAppState extends State<FotextApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      widget.settings.drafts.flushAll();
+    } else if (state == AppLifecycleState.resumed) {
       unawaited(FotextSystemProxy.instance.refresh());
       if (widget.settings.accentColor == 0) {
         unawaited(_loadMonet());

@@ -26,6 +26,15 @@ class AnthropicAdapter extends SseAdapterBase {
 
   @override
   Stream<LlmChunk> stream(LlmRequest request, {LlmCancelToken? cancelToken}) {
+    if (!request.stream) {
+      return postJson(
+        url: buildUrl(request.provider),
+        body: buildBody(request),
+        headers: buildHeaders(request.provider, stream: false),
+        parseResponse: parseJsonResponse,
+        cancelToken: cancelToken,
+      );
+    }
     return postSse(
       url: buildUrl(request.provider),
       body: buildBody(request),
@@ -42,10 +51,13 @@ class AnthropicAdapter extends SseAdapterBase {
     return '$base/v1/messages';
   }
 
-  Map<String, String> buildHeaders(ProviderConfig provider) {
+  Map<String, String> buildHeaders(
+    ProviderConfig provider, {
+    bool stream = true,
+  }) {
     final headers = <String, String>{
       'content-type': 'application/json',
-      'accept': 'text/event-stream',
+      'accept': stream ? 'text/event-stream' : 'application/json',
       'anthropic-version': apiVersion,
     };
     final key = provider.apiKey.trim();
@@ -120,7 +132,7 @@ class AnthropicAdapter extends SseAdapterBase {
         ? configuredMax
         : (useThinking ? budget + 4096 : 8192);
     body['messages'] = messages;
-    body['stream'] = true;
+    body['stream'] = request.stream;
     if (systemBlocks.isNotEmpty) body['system'] = systemBlocks;
 
     final s = request.sampling;
@@ -229,6 +241,54 @@ class AnthropicAdapter extends SseAdapterBase {
         // ping / content_block_start / content_block_stop 等都不带正文。
         return null;
     }
+  }
+
+  /// 解析非流式 Anthropic `/v1/messages` JSON 响应。
+  LlmChunk parseJsonResponse(Map<String, Object?> decoded) {
+    if (jsonText(decoded['type']) == 'error' || decoded['error'] != null) {
+      final error = decoded['error'];
+      final message = error is Map
+          ? jsonText(error['message'])
+          : jsonText(error);
+      return LlmChunk(
+        error: message.isEmpty ? 'Anthropic 返回了未知错误' : message,
+        done: true,
+      );
+    }
+    final textBuf = StringBuffer();
+    final reasonBuf = StringBuffer();
+    final content = decoded['content'];
+    if (content is List) {
+      for (final block in content) {
+        if (block is! Map) continue;
+        final kind = jsonText(block['type']);
+        if (kind == 'thinking') {
+          reasonBuf.write(jsonText(block['thinking']));
+        } else if (kind == 'text') {
+          textBuf.write(jsonText(block['text']));
+        }
+      }
+    }
+    var prompt = 0;
+    var completion = 0;
+    var cached = 0;
+    final usage = decoded['usage'];
+    if (usage is Map) {
+      final input = jsonInt(usage['input_tokens']);
+      cached = jsonInt(usage['cache_read_input_tokens']);
+      final created = jsonInt(usage['cache_creation_input_tokens']);
+      prompt = input + cached + created;
+      completion = jsonInt(usage['output_tokens']);
+    }
+    return LlmChunk(
+      delta: textBuf.toString(),
+      reasoning: reasonBuf.toString(),
+      finishReason: jsonText(decoded['stop_reason']),
+      promptTokens: prompt,
+      completionTokens: completion,
+      cachedTokens: cached,
+      done: true,
+    );
   }
 
   /// `GET {baseUrl}/v1/models`；非 2xx 或网络故障时抛出中文 [LlmRequestException]。

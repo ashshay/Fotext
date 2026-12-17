@@ -7,6 +7,7 @@ import '../theme.dart';
 import 'common.dart';
 import 'glyphs.dart';
 import 'model_switch_pill.dart';
+import 'thinking_level_selector.dart';
 
 /// 纯 AI 写作模式的底部液态玻璃功能栏：
 /// 左侧一键切模型，右侧列出全部 AI 写作功能，点击任意功能弹出要求与字数限定窗。
@@ -63,9 +64,12 @@ class AiCommandBar extends StatelessWidget {
                     ),
                   ),
                 )
-              else
+              else ...[
                 const ModelSwitchPill(),
-              const SizedBox(width: 8),
+                const SizedBox(width: 5),
+                const ThinkingLevelPill(),
+              ],
+              const SizedBox(width: 6),
               Expanded(
                 child: ListView(
                   scrollDirection: Axis.horizontal,

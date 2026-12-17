@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'core/llm/llm_client.dart';
 import 'core/system_proxy.dart';
 import 'data/book_repo.dart';
+import 'data/manual_seeder.dart';
 import 'data/provider_vault.dart';
 import 'data/settings.dart';
 import 'data/sqlite_store.dart';
@@ -22,6 +23,7 @@ Future<void> main() async {
   unawaited(updater.loadCurrentVersion());
   final store = await SqliteStore.open();
   final repo = BookRepo(store: store);
+  await ManualSeeder.ensureSeeded(repo: repo, settings: settings);
   final studio = StudioState();
   final vault = ProviderVault(store);
   unawaited(vault.load());

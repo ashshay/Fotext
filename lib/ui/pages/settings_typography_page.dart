@@ -160,6 +160,14 @@ class SettingsTypographyPage extends StatelessWidget {
                   onChanged: settings.setReadModeImmersive,
                 ),
               ),
+              FrostedListRow(
+                title: const Text('自动保存输入草稿'),
+                subtitle: const Text('写作要求、聊天、设定表单等文本框在输入时自动暂存，误关或切后台后恢复'),
+                trailing: Switch(
+                  value: settings.autoSaveDrafts,
+                  onChanged: settings.setAutoSaveDrafts,
+                ),
+              ),
               _Slider(
                 title: '自动落盘间隔',
                 value: settings.autoSaveMs.toDouble(),

@@ -4,6 +4,7 @@ import 'package:prism_ui/prism_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../data/book_repo.dart';
+import '../../data/manual_seeder.dart';
 import '../../data/models.dart';
 import '../../data/settings.dart';
 import '../../data/updater.dart';
@@ -14,6 +15,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/glyphs.dart';
 import '../widgets/update_dialog.dart';
+import 'book_studio_page.dart';
 import 'settings_appearance_page.dart';
 import 'settings_data_page.dart';
 import 'settings_providers_page.dart';
@@ -174,6 +176,44 @@ class _StudioPageState extends State<StudioPage> {
                   const FrostedSectionTitle('关于'),
                   FrostedSettingsGroup(
                     children: [
+                      FrostedListRow(
+                        leading: GlyphIcon(
+                          FotextGlyphs.read,
+                          size: 20,
+                          color: context.accent,
+                        ),
+                        title: const Text('使用说明书'),
+                        subtitle: const Text('打开书架内的《Fotext · 使用说明书》，也可直接让 AI 解答用法'),
+                        trailing: const GlyphIcon(
+                          Glyphs.chevronForward,
+                          size: 16,
+                        ),
+                        onPressed: () async {
+                          final repo = context.read<BookRepo>();
+                          final settings = context.read<FotextSettings>();
+                          final chrome = context.read<ChromeController>();
+                          final existing = await repo.book(
+                            ManualSeeder.manualBookId,
+                          );
+                          if (existing == null) {
+                            await ManualSeeder.ensureSeeded(
+                              repo: repo,
+                              settings: settings,
+                              force: true,
+                            );
+                            chrome.requestShelfRefresh();
+                          }
+                          if (!context.mounted) return;
+                          await openDetail(
+                            context,
+                            const BookStudioPage(
+                              bookId: ManualSeeder.manualBookId,
+                            ),
+                            selection: ManualSeeder.manualBookId,
+                          );
+                          if (mounted) await _load();
+                        },
+                      ),
                       FrostedListRow(
                         leading: GlyphIcon(
                           FrostedGlyphs.download,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -13,6 +14,7 @@ import '../../core/context_packer.dart'
 import '../../core/llm/provider_models.dart';
 import '../../core/st/prompt_assembler.dart';
 import '../../data/book_repo.dart';
+import '../../data/draft_store.dart';
 import '../../data/models.dart';
 import '../../data/settings.dart';
 import '../../data/st_models.dart';
@@ -20,7 +22,9 @@ import '../../data/tavern_repo.dart';
 import '../nav.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
+import '../widgets/model_switch_pill.dart';
 import '../widgets/thinking_level_selector.dart';
 
 enum SystemPromptMode {
@@ -41,6 +45,7 @@ Future<String?> showQuickSystemPromptSheet(
   required String hint,
   required SystemPromptMode mode,
   List<String> quickMacros = const [],
+  String? draftKey,
 }) async {
   final bookRepo = context.read<BookRepo>();
   final templates = (await bookRepo.prompts())
@@ -58,6 +63,7 @@ Future<String?> showQuickSystemPromptSheet(
       templates: templates,
       quickMacros: quickMacros,
       bookRepo: bookRepo,
+      draftKey: draftKey,
     ),
   );
 }
@@ -72,6 +78,7 @@ class _QuickSystemPromptSheet extends StatefulWidget {
     required this.templates,
     required this.quickMacros,
     required this.bookRepo,
+    this.draftKey,
   });
 
   final String title;
@@ -82,6 +89,7 @@ class _QuickSystemPromptSheet extends StatefulWidget {
   final List<PromptCard> templates;
   final List<String> quickMacros;
   final BookRepo bookRepo;
+  final String? draftKey;
 
   @override
   State<_QuickSystemPromptSheet> createState() =>
@@ -92,15 +100,25 @@ class _QuickSystemPromptSheetState extends State<_QuickSystemPromptSheet> {
   late final TextEditingController _ctrl = TextEditingController(
     text: widget.initialText,
   );
+  TextDraftBinding? _draft;
 
   @override
   void initState() {
     super.initState();
+    if (widget.draftKey != null && widget.draftKey!.trim().isNotEmpty) {
+      _draft = TextDraftBinding(
+        store: draftStoreOf(context),
+        key: widget.draftKey,
+        controller: _ctrl,
+        baseline: widget.initialText,
+      );
+    }
     _ctrl.addListener(_onChanged);
   }
 
   @override
   void dispose() {
+    _draft?.dispose();
     _ctrl.removeListener(_onChanged);
     _ctrl.dispose();
     super.dispose();
@@ -132,6 +150,7 @@ class _QuickSystemPromptSheetState extends State<_QuickSystemPromptSheet> {
       context,
       title: '另存为系统提示词模板',
       hint: '模板名，例如：我的古风长篇提示词',
+      draftKey: 'sys_prompt:save_tpl_title',
     );
     if (title == null || title.trim().isEmpty || !mounted) return;
     await widget.bookRepo.savePrompt(
@@ -189,11 +208,30 @@ class _QuickSystemPromptSheetState extends State<_QuickSystemPromptSheet> {
                   ),
                 ),
                 FilledButton(
-                  onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
+                  onPressed: () {
+                    _draft?.clearAndDetach();
+                    Navigator.of(context).pop(_ctrl.text.trim());
+                  },
                   child: const Text('保存'),
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+            AiQuickConfigBar(
+              slot: widget.mode == SystemPromptMode.tavern
+                  ? ModelRouteSlot.tavern
+                  : ModelRouteSlot.text,
+              inlineThinking: false,
+            ),
+            if (_draft?.restored ?? false) ...[
+              const SizedBox(height: 8),
+              DraftRestoredBanner(
+                onRestore: () {
+                  _draft?.restoreBaseline();
+                  if (mounted) setState(() {});
+                },
+              ),
+            ],
             const SizedBox(height: 10),
             TextField(
               controller: _ctrl,
@@ -363,6 +401,10 @@ class SystemPromptPage extends StatefulWidget {
 }
 
 class _SystemPromptPageState extends State<SystemPromptPage> {
+  late final TavernRepo _tavernRepo = context.read<TavernRepo>();
+  late final BookRepo _bookRepo = context.read<BookRepo>();
+  late final FotextSettings _settings = context.read<FotextSettings>();
+  late final TextDraftStore? _drafts = draftStoreOf(context);
   late SystemPromptMode _mode = widget.initialMode;
   List<StPreset> _presets = const [];
   StPreset _activePreset = builtinStPresets.first;
@@ -371,49 +413,98 @@ class _SystemPromptPageState extends State<SystemPromptPage> {
   final TextEditingController _tavernMain = TextEditingController();
   final TextEditingController _tavernPost = TextEditingController();
   final TextEditingController _writingSys = TextEditingController();
+  String _lastTavernMain = '';
+  String _lastTavernPost = '';
+  String _lastWritingSys = '';
+  Timer? _tavernSaveTimer;
+  Timer? _writingSaveTimer;
+  bool _tavernDirty = false;
+  bool _writingDirty = false;
+  bool _suppressAutoSave = false;
   bool _forbidCharOverride = false;
   bool _loading = true;
 
   @override
   void initState() {
     super.initState();
-    _tavernMain.addListener(_onFieldEdit);
-    _writingSys.addListener(_onFieldEdit);
-    _load();
+    _tavernMain.addListener(_onTavernEdit);
+    _tavernPost.addListener(_onTavernEdit);
+    _writingSys.addListener(_onWritingEdit);
+    _drafts?.registerFlusher(_flushAll);
+    unawaited(_load());
   }
 
   @override
   void dispose() {
-    _tavernMain.removeListener(_onFieldEdit);
-    _writingSys.removeListener(_onFieldEdit);
+    _drafts?.unregisterFlusher(_flushAll);
+    _tavernSaveTimer?.cancel();
+    _writingSaveTimer?.cancel();
+    _flushAll();
+    _tavernMain.removeListener(_onTavernEdit);
+    _tavernPost.removeListener(_onTavernEdit);
+    _writingSys.removeListener(_onWritingEdit);
     _tavernMain.dispose();
     _tavernPost.dispose();
     _writingSys.dispose();
     super.dispose();
   }
 
-  void _onFieldEdit() {
+  void _flushAll() {
+    _tavernSaveTimer?.cancel();
+    _writingSaveTimer?.cancel();
+    if (_loading) return;
+    if (_tavernDirty) unawaited(_saveTavernPrompt(silent: true));
+    if (_writingDirty) _saveWritingPrompt(silent: true);
+  }
+
+  void _onTavernEdit() {
+    if (_suppressAutoSave || _loading) return;
+    final changed =
+        _tavernMain.text != _lastTavernMain ||
+        _tavernPost.text != _lastTavernPost;
+    if (!changed) return;
+    _lastTavernMain = _tavernMain.text;
+    _lastTavernPost = _tavernPost.text;
+    _tavernDirty = true;
+    _tavernSaveTimer?.cancel();
+    _tavernSaveTimer = Timer(
+      Duration(milliseconds: _settings.autoSaveMs),
+      () => unawaited(_saveTavernPrompt(silent: true)),
+    );
+    if (mounted) setState(() {});
+  }
+
+  void _onWritingEdit() {
+    if (_suppressAutoSave || _loading) return;
+    if (_writingSys.text == _lastWritingSys) return;
+    _lastWritingSys = _writingSys.text;
+    _writingDirty = true;
+    _writingSaveTimer?.cancel();
+    _writingSaveTimer = Timer(
+      Duration(milliseconds: _settings.autoSaveMs),
+      () => _saveWritingPrompt(silent: true),
+    );
     if (mounted) setState(() {});
   }
 
   Future<void> _load() async {
-    final tavernRepo = context.read<TavernRepo>();
-    final bookRepo = context.read<BookRepo>();
-    final settings = context.read<FotextSettings>();
-
-    final presets = await tavernRepo.presets();
-    final active = await tavernRepo.resolvePreset(
-      globalId: settings.tavernPresetId,
+    final presets = await _tavernRepo.presets();
+    final active = await _tavernRepo.resolvePreset(
+      globalId: _settings.tavernPresetId,
     );
-    final allPrompts = await bookRepo.prompts();
+    final allPrompts = await _bookRepo.prompts();
     final templates = allPrompts
         .where((p) => p.kind == PromptKind.system)
         .toList(growable: false);
 
     if (!mounted) return;
     _presets = presets;
+    _suppressAutoSave = true;
     _bindPreset(active);
-    _writingSys.text = settings.writingSystemPrompt;
+    _writingSys.text = _settings.writingSystemPrompt;
+    _lastWritingSys = _writingSys.text;
+    _writingDirty = false;
+    _suppressAutoSave = false;
     setState(() {
       _templates = templates;
       _loading = false;
@@ -434,13 +525,21 @@ class _SystemPromptPageState extends State<SystemPromptPage> {
         postText = b.content;
       }
     }
+    final prevSuppress = _suppressAutoSave;
+    _suppressAutoSave = true;
     _tavernMain.text = mainText;
     _tavernPost.text = postText;
+    _lastTavernMain = mainText;
+    _lastTavernPost = postText;
+    _tavernDirty = false;
     _forbidCharOverride = forbid;
+    _suppressAutoSave = prevSuppress;
   }
 
   Future<void> _switchPreset() async {
     if (_presets.isEmpty) return;
+    if (_tavernDirty) await _saveTavernPrompt(silent: true);
+    if (!mounted) return;
     final picked = await showFrostedChoices<String>(
       context,
       title: '选择要编辑的酒馆预设',
@@ -455,12 +554,12 @@ class _SystemPromptPageState extends State<SystemPromptPage> {
     );
     if (picked == null || !mounted) return;
     final next = _presets.firstWhere((p) => p.id == picked);
-    context.read<FotextSettings>().setTavernPresetId(next.id);
+    _settings.setTavernPresetId(next.id);
     setState(() => _bindPreset(next));
   }
 
-  Future<void> _saveTavernPrompt() async {
-    final tavernRepo = context.read<TavernRepo>();
+  Future<void> _saveTavernPrompt({bool silent = false}) async {
+    _tavernSaveTimer?.cancel();
     final nextPrompts = List<StPromptBlock>.of(_activePreset.prompts);
     final nextOrder = List<StPromptOrderItem>.of(_activePreset.promptOrder);
 
@@ -514,22 +613,32 @@ class _SystemPromptPageState extends State<SystemPromptPage> {
       prompts: nextPrompts,
       promptOrder: nextOrder,
     );
-    await tavernRepo.savePreset(updated);
+    _activePreset = updated;
+    _tavernDirty = false;
+    _presets = [
+      for (final p in _presets) p.id == updated.id ? updated : p,
+    ];
+    await _tavernRepo.savePreset(updated);
     if (!mounted) return;
-    setState(() => _activePreset = updated);
-    showFrostedToast(context, '已保存到预设「${updated.name}」');
+    setState(() {});
+    if (!silent) {
+      showFrostedToast(context, '已保存到预设「${updated.name}」');
+    }
   }
 
-  void _saveWritingPrompt() {
-    context.read<FotextSettings>().setWritingSystemPrompt(
-      _writingSys.text.trim(),
-    );
-    showFrostedToast(
-      context,
-      _writingSys.text.trim().isEmpty
-          ? '已恢复使用内置默认创作守则'
-          : '写作系统提示词已保存（原样置顶发送，下一次生成生效）',
-    );
+  void _saveWritingPrompt({bool silent = false}) {
+    _writingSaveTimer?.cancel();
+    _writingDirty = false;
+    final value = _writingSys.text.trim();
+    _settings.setWritingSystemPrompt(value);
+    if (!mounted) return;
+    setState(() {});
+    if (!silent) {
+      showFrostedToast(
+        context,
+        value.isEmpty ? '已恢复使用内置默认创作守则' : '写作系统提示词已保存（原样置顶发送，下一次生成生效）',
+      );
+    }
   }
 
   Future<void> _saveCurrentAsTemplate() async {
@@ -546,6 +655,7 @@ class _SystemPromptPageState extends State<SystemPromptPage> {
       hint: _mode == SystemPromptMode.tavern
           ? '例如：酒馆 · 悬疑克制风'
           : '例如：写作 · 轻快都市视角',
+      draftKey: 'sys_prompt:page_tpl_title',
     );
     if (title == null || title.trim().isEmpty || !mounted) return;
     await context.read<BookRepo>().savePrompt(
@@ -676,6 +786,7 @@ class _SystemPromptPageState extends State<SystemPromptPage> {
           initial: card.body,
           multiline: true,
           confirmText: '保存',
+          draftKey: 'sys_prompt:tpl:${card.id}',
         );
         if (next == null || next.trim().isEmpty || !mounted) return;
         await repo.savePrompt(
@@ -738,7 +849,11 @@ class _SystemPromptPageState extends State<SystemPromptPage> {
               : (_mode == SystemPromptMode.tavern
                     ? _saveTavernPrompt
                     : _saveWritingPrompt),
-          child: const Text('保存'),
+          child: Text(
+            (_mode == SystemPromptMode.tavern ? _tavernDirty : _writingDirty)
+                ? '保存'
+                : '已保存',
+          ),
         ),
       ],
       body: _loading

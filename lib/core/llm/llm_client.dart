@@ -15,15 +15,124 @@ import 'provider_models.dart';
 /// 上层不需要 try/catch。
 class LlmCancelToken {
   bool _cancelled = false;
+  String _reason = '';
+  final Set<void Function()> _listeners = <void Function()>{};
 
   bool get isCancelled => _cancelled;
+  String get reason => _reason;
 
-  void cancel() => _cancelled = true;
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+
+  void cancel([String reason = '']) {
+    if (_cancelled) return;
+    _cancelled = true;
+    _reason = reason;
+    for (final fn in List<void Function()>.of(_listeners)) {
+      try {
+        fn();
+      } on Object {
+        // 忽略单个取消监听异常，保证底层请求与定时器继续释放。
+      }
+    }
+    _listeners.clear();
+  }
 
   /// 已取消时抛出内部哨兵异常，只会被适配器自己吞掉。
   void throwIfCancelled() {
     if (_cancelled) throw const _LlmCancelled();
   }
+}
+
+/// 默认的流式无有效输出空闲超时（3 分钟；仅心跳包不刷新计时）。
+const Duration defaultLlmIdleTimeout = Duration(minutes: 3);
+
+/// 为流式响应增加「无有效输出自动中止」保护。
+///
+/// 只有收到非空 `delta` 或 `reasoning` 时才刷新计时；服务端纯保活心跳或空块不会
+/// 刷新计时。超时后触发 [onTimeout]、取消 [cancelToken] 并吐出一条带中文说明的
+/// 错误 chunk，随后安静关闭流。
+Stream<LlmChunk> watchStreamIdleTimeout(
+  Stream<LlmChunk> source, {
+  required Duration timeout,
+  required LlmCancelToken cancelToken,
+  void Function()? onTimeout,
+}) {
+  if (timeout <= Duration.zero) return source;
+  late StreamController<LlmChunk> controller;
+  StreamSubscription<LlmChunk>? sub;
+  Timer? timer;
+  var closed = false;
+
+  void finish() {
+    if (closed) return;
+    closed = true;
+    timer?.cancel();
+    timer = null;
+    unawaited(sub?.cancel());
+    if (!controller.isClosed) {
+      unawaited(controller.close());
+    }
+  }
+
+  void armTimer() {
+    timer?.cancel();
+    timer = Timer(timeout, () {
+      if (closed || cancelToken.isCancelled) return;
+      final label = timeout.inSeconds >= 60 && timeout.inSeconds % 60 == 0
+          ? '${timeout.inMinutes} 分钟'
+          : (timeout.inSeconds > 0
+                ? '${timeout.inSeconds} 秒'
+                : '${timeout.inMilliseconds} 毫秒');
+      onTimeout?.call();
+      cancelToken.cancel('timeout');
+      if (!controller.isClosed) {
+        controller.add(
+          LlmChunk(
+            error: '连续 $label 未收到有效输出（可能断流或模型无响应），已自动中止并保留已生成内容',
+            done: true,
+          ),
+        );
+      }
+      finish();
+    });
+  }
+
+  controller = StreamController<LlmChunk>(
+    onListen: () {
+      armTimer();
+      sub = source.listen(
+        (chunk) {
+          if (closed) return;
+          if (chunk.hasOutput) armTimer();
+          controller.add(chunk);
+          if (chunk.done || chunk.error != null) finish();
+        },
+        onError: (Object err, StackTrace st) {
+          if (closed) return;
+          controller.addError(err, st);
+          finish();
+        },
+        onDone: finish,
+      );
+    },
+    onCancel: () {
+      finish();
+      // 显式返回绑定当前 Zone 的已完成 Future，避免 await for 中 break 回退到
+      // root zone 的 Future._nullFuture（影响 FakeAsync / runZonedGuarded 恢复）。
+      return Future<void>.value();
+    },
+  );
+  return controller.stream;
 }
 
 class _LlmCancelled implements Exception {
@@ -196,11 +305,18 @@ abstract class SseAdapterBase implements LlmAdapter {
     required Map<String, String> headers,
     LlmCancelToken? cancelToken,
   }) async* {
+    final dioCancel = CancelToken();
+    void onCancel() {
+      if (!dioCancel.isCancelled) dioCancel.cancel('cancelled');
+    }
+
+    cancelToken?.addListener(onCancel);
     try {
       cancelToken?.throwIfCancelled();
       final response = await dio.post<dynamic>(
         url,
         data: body,
+        cancelToken: dioCancel,
         options: Options(
           responseType: ResponseType.stream,
           headers: headers,
@@ -259,8 +375,97 @@ abstract class SseAdapterBase implements LlmAdapter {
       if (!finished) yield const LlmChunk(done: true);
     } on _LlmCancelled {
       yield const LlmChunk(done: true);
+    } on DioException catch (error) {
+      if (error.type == DioExceptionType.cancel ||
+          (cancelToken?.isCancelled ?? false)) {
+        yield const LlmChunk(done: true);
+      } else {
+        yield LlmChunk(error: _describeError(error), done: true);
+      }
     } catch (error) {
       yield LlmChunk(error: _describeError(error), done: true);
+    } finally {
+      cancelToken?.removeListener(onCancel);
+    }
+  }
+
+  /// 发起非流式 JSON POST，等待完整响应后通过 [parseResponse] 吐出单条结束 chunk。
+  Stream<LlmChunk> postJson({
+    required String url,
+    required Map<String, Object?> body,
+    required Map<String, String> headers,
+    required LlmChunk Function(Map<String, Object?> decoded) parseResponse,
+    LlmCancelToken? cancelToken,
+  }) async* {
+    final dioCancel = CancelToken();
+    void onCancel() {
+      if (!dioCancel.isCancelled) dioCancel.cancel('cancelled');
+    }
+
+    cancelToken?.addListener(onCancel);
+    try {
+      cancelToken?.throwIfCancelled();
+      final response = await dio.post<dynamic>(
+        url,
+        data: body,
+        cancelToken: dioCancel,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: headers,
+          validateStatus: (_) => true,
+        ),
+      );
+      cancelToken?.throwIfCancelled();
+      final status = response.statusCode ?? 0;
+      final rawData = response.data;
+      final text = rawData is String
+          ? rawData.trim()
+          : (rawData is List<int>
+                ? utf8.decode(rawData, allowMalformed: true).trim()
+                : jsonEncode(rawData));
+      if (status < 200 || status >= 300) {
+        final detail = text.length > 500 ? text.substring(0, 500) : text;
+        yield LlmChunk(
+          error: 'HTTP $status${detail.isEmpty ? '' : '：$detail'}',
+          done: true,
+        );
+        return;
+      }
+      Object? decoded;
+      try {
+        decoded = rawData is Map ? rawData : jsonDecode(text);
+      } on Object catch (error) {
+        yield LlmChunk(error: '解析非流式响应失败：$error', done: true);
+        return;
+      }
+      if (decoded is! Map) {
+        yield const LlmChunk(error: '服务端返回的非流式响应格式不正确', done: true);
+        return;
+      }
+      final parsed = parseResponse(decoded.cast<String, Object?>());
+      yield LlmChunk(
+        delta: parsed.delta,
+        reasoning: parsed.reasoning,
+        done: true,
+        promptTokens: parsed.promptTokens,
+        completionTokens: parsed.completionTokens,
+        cachedTokens: parsed.cachedTokens,
+        finishReason: parsed.finishReason,
+        error: parsed.error,
+      );
+    } on _LlmCancelled {
+      yield const LlmChunk(done: true);
+    } on DioException catch (error) {
+      if (error.type == DioExceptionType.cancel ||
+          (cancelToken?.isCancelled ?? false)) {
+        yield const LlmChunk(done: true);
+      } else {
+        yield LlmChunk(error: _describeError(error), done: true);
+      }
+    } catch (error) {
+      yield LlmChunk(error: _describeError(error), done: true);
+    } finally {
+      cancelToken?.removeListener(onCancel);
     }
   }
 
@@ -345,8 +550,9 @@ class LlmClient {
   /// 注意：异常会在订阅这条流时以 stream error 的形式抛出（async* 语义）。
   Stream<LlmChunk> streamRoute(
     String route,
-    LlmRequest Function(ProviderConfig provider, String model) build,
-  ) async* {
+    LlmRequest Function(ProviderConfig provider, String model) build, {
+    LlmCancelToken? cancelToken,
+  }) async* {
     final raw = route.trim();
     final target = RouteTarget.parse(raw);
     if (target == null) {
@@ -356,7 +562,9 @@ class LlmClient {
     }
     final provider = await providerById(target.providerId);
     final request = build(provider, target.model);
-    yield* adapterFor(provider.protocol).stream(request);
+    yield* adapterFor(
+      provider.protocol,
+    ).stream(request, cancelToken: cancelToken);
   }
 
   /// 简易对话：把 system + 一轮用户消息拼成 LlmRequest 并收集完整结果。

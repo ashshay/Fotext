@@ -8,7 +8,9 @@ import '../../data/models.dart';
 import '../ai_controller.dart';
 import '../theme.dart';
 import 'common.dart';
+import 'context_pill.dart';
 import 'glyphs.dart';
+import 'model_switch_pill.dart';
 
 /// AI 写作流式生成与审阅卡：
 ///
@@ -29,6 +31,7 @@ class DiffReviewCard extends StatefulWidget {
     this.onEditSummary,
     this.onNextChapter,
     this.maxLines,
+    this.showModelSwitch = false,
   });
 
   final AiSuggestion suggestion;
@@ -46,6 +49,9 @@ class DiffReviewCard extends StatefulWidget {
 
   /// 为 null 时全量逐段展开（写作主画布）；侧栏历史预览可传固定值收拢。
   final int? maxLines;
+
+  /// 是否在非流式态底部展示当前任务槽位的模型与思考强度快捷切换条。
+  final bool showModelSwitch;
 
   @override
   State<DiffReviewCard> createState() => _DiffReviewCardState();
@@ -101,20 +107,37 @@ class _DiffReviewCardState extends State<DiffReviewCard> {
               if (streaming) ...[
                 const ActivityIndicator(size: 11),
                 const SizedBox(width: 5),
-                Text(
-                  words > 0 ? '生成中 · $words 字 · ${paragraphs.length} 段' : '等待首字…',
-                  style: AppTextStyle.caption2
-                      .of(context)
-                      .copyWith(color: context.inkSecondary),
+                Flexible(
+                  child: Text(
+                    suggestion.autoContinueRound > 0
+                        ? '自动续接 (${suggestion.autoContinueRound}/${suggestion.maxAutoContinueRounds}) · $words 字'
+                        : (words > 0
+                              ? '生成中 · $words 字 · ${paragraphs.length} 段'
+                              : '等待首字…'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTextStyle.caption2
+                        .of(context)
+                        .copyWith(color: context.inkSecondary),
+                  ),
                 ),
-              ] else if (suggestion.cancelled)
+              ] else if (suggestion.timedOut)
+                FrostedTag(
+                  label: '已超时 · $words 字',
+                  color: context.scheme.error,
+                )
+              else if (suggestion.cancelled)
                 FrostedTag(label: '已停止 · $words 字', color: context.inkSecondary)
               else if (error.isEmpty && !suggestion.isEmpty) ...[
-                Text(
-                  '$words 字 · ${paragraphs.length} 段',
-                  style: AppTextStyle.caption2
-                      .of(context)
-                      .copyWith(color: context.inkTertiary),
+                Flexible(
+                  child: Text(
+                    '$words 字 · ${paragraphs.length} 段',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTextStyle.caption2
+                        .of(context)
+                        .copyWith(color: context.inkTertiary),
+                  ),
                 ),
                 if (suggestion.kind == AiTaskKind.summary &&
                     widget.summaryAutoSaved) ...[
@@ -122,7 +145,25 @@ class _DiffReviewCardState extends State<DiffReviewCard> {
                   FrostedTag(label: '✓ 已写入梗概', color: context.accent),
                 ],
               ],
+              if (suggestion.restoredFromCheckpoint && !streaming) ...[
+                const SizedBox(width: 6),
+                FrostedTag(label: '草稿恢复', color: context.accent),
+              ],
               const Spacer(),
+              if (!streaming &&
+                  (suggestion.usage.hasUsage ||
+                      suggestion.blocks.isNotEmpty ||
+                      suggestion.systemSent.isNotEmpty))
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: SubmissionLogPill(
+                    systemPrompt: suggestion.systemSent,
+                    blocks: suggestion.blocks,
+                    userMessage: suggestion.userSent,
+                    usage: suggestion.usage,
+                    model: suggestion.model,
+                  ),
+                ),
               if (canDiff && widget.maxLines == null)
                 Padding(
                   padding: const EdgeInsets.only(right: 4),
@@ -212,6 +253,13 @@ class _DiffReviewCardState extends State<DiffReviewCard> {
                     maxLines: widget.maxLines,
                   ),
           if (!streaming) ...[
+            if (widget.showModelSwitch) ...[
+              const SizedBox(height: 10),
+              AiQuickConfigBar(
+                slot: suggestion.kind.routeSlot,
+                inlineThinking: false,
+              ),
+            ],
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
@@ -256,7 +304,11 @@ class _DiffReviewCardState extends State<DiffReviewCard> {
                   ),
                 if (widget.onContinue != null &&
                     !suggestion.isEmpty &&
-                    (warning.isNotEmpty || suggestion.cancelled))
+                    (warning.isNotEmpty ||
+                        suggestion.cancelled ||
+                        suggestion.timedOut ||
+                        suggestion.restoredFromCheckpoint ||
+                        error.isNotEmpty))
                   _Action(label: '▸ 继续补完', onTap: widget.onContinue),
                 _Action(
                   label: suggestion.kind == AiTaskKind.summary

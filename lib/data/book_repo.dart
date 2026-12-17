@@ -1,3 +1,5 @@
+import '../core/chapter_ai_helper.dart' show stripChapterNumberPrefix;
+import '../core/novel_format.dart' show cnNumber;
 import '../ui/theme.dart' show dayKey;
 import 'models.dart';
 import 'store.dart';
@@ -225,10 +227,127 @@ class BookRepo {
     }
   }
 
+  /// 将多章按顺序合并到第一选中章中：合并前先给首章拍一张历史快照，其余章删除并重算全书字数。
+  Future<Chapter?> mergeChapters(List<Chapter> selected) async {
+    if (selected.length < 2) return selected.firstOrNull;
+    final ordered = <Chapter>[...selected]
+      ..sort((a, b) => a.sortIndex.compareTo(b.sortIndex));
+    final primary = ordered.first;
+    final rest = ordered.skip(1).toList(growable: false);
+    if (primary.content.trim().isNotEmpty) {
+      await snapshot(primary, label: '合并章节前', skipIfSame: false);
+    }
+    final parts = <String>[
+      if (primary.content.trim().isNotEmpty) primary.content.trimRight(),
+      for (final ch in rest)
+        if (ch.content.trim().isNotEmpty) ch.content.trim(),
+    ];
+    final mergedContent = parts.join('\n\n');
+    final saved = await saveChapterContent(
+      primary,
+      mergedContent,
+      countTowardsToday: false,
+    );
+    for (final ch in rest) {
+      await store.deleteChapter(ch.id);
+    }
+    await recomputeBookWords(primary.bookId);
+    return saved;
+  }
+
+  /// 批量移动章节到指定分卷末尾。
+  Future<void> moveChaptersToVolume(
+    String bookId,
+    List<Chapter> chapters,
+    String targetVolumeId,
+  ) async {
+    if (chapters.isEmpty) return;
+    final all = await store.chapters(bookId);
+    var nextIndex = 0;
+    for (final ch in all) {
+      if (ch.sortIndex >= nextIndex) nextIndex = ch.sortIndex + 1;
+    }
+    final ordered = <Chapter>[...chapters]
+      ..sort((a, b) => a.sortIndex.compareTo(b.sortIndex));
+    for (final ch in ordered) {
+      await store.saveChapter(
+        ch.copyWith(volumeId: targetVolumeId, sortIndex: nextIndex++),
+      );
+    }
+    await _touchBook(bookId);
+  }
+
+  /// 按当前顺序重新编号整本书或指定分卷的章节标题（保留原有副标题，格式「第X章 副标题」）。
+  Future<int> renumberChapters(String bookId, {String? volumeId}) async {
+    final all = await store.chapters(bookId);
+    final volumes = await store.volumes(bookId);
+    final volumeOrder = <String, int>{
+      for (var i = 0; i < volumes.length; i++) volumes[i].id: i,
+    };
+    final targets =
+        all
+            .where((c) => volumeId == null || c.volumeId == volumeId)
+            .toList(growable: true)
+          ..sort((a, b) {
+            final va = volumeOrder[a.volumeId] ?? 1 << 20;
+            final vb = volumeOrder[b.volumeId] ?? 1 << 20;
+            if (va != vb) return va.compareTo(vb);
+            return a.sortIndex.compareTo(b.sortIndex);
+          });
+    var changed = 0;
+    for (var i = 0; i < targets.length; i++) {
+      final ch = targets[i];
+      final prefix = '第${cnNumber(i + 1)}章';
+      final sub = stripChapterNumberPrefix(ch.title);
+      final nextTitle = sub.isEmpty ? prefix : '$prefix $sub';
+      if (nextTitle != ch.title) {
+        await store.saveChapter(ch.copyWith(title: nextTitle));
+        changed++;
+      }
+    }
+    if (changed > 0) await _touchBook(bookId);
+    return changed;
+  }
+
   Future<void> renameVolume(Volume volume, String title) =>
       store.saveVolume(volume.copyWith(title: title));
 
-  Future<void> deleteVolume(Volume volume) async {
+  /// 删除一个分卷。
+  ///
+  /// 当 [moveChaptersToVolumeId] 指向本书的另一个有效分卷时，先将本卷章节按顺序
+  /// 移入目标分卷末尾再删除空卷；否则一并删除本卷内的所有章节、快照与批注。
+  Future<void> deleteVolume(
+    Volume volume, {
+    String? moveChaptersToVolumeId,
+  }) async {
+    final targetId = moveChaptersToVolumeId?.trim();
+    if (targetId != null && targetId.isNotEmpty) {
+      if (targetId == volume.id) {
+        throw ArgumentError('目标分卷不能是要删除的同一卷');
+      }
+      final volumes = await store.volumes(volume.bookId);
+      final exists = volumes.any((v) => v.id == targetId);
+      if (!exists) {
+        throw ArgumentError('找不到用于承接章节的目标分卷');
+      }
+      final allChapters = await store.chapters(volume.bookId);
+      final moving = allChapters
+          .where((c) => c.volumeId == volume.id)
+          .toList(growable: false);
+      if (moving.isNotEmpty) {
+        var nextIndex = 0;
+        for (final chapter in allChapters) {
+          if (chapter.volumeId != volume.id && chapter.sortIndex >= nextIndex) {
+            nextIndex = chapter.sortIndex + 1;
+          }
+        }
+        for (final chapter in moving) {
+          await store.saveChapter(
+            chapter.copyWith(volumeId: targetId, sortIndex: nextIndex++),
+          );
+        }
+      }
+    }
     await store.deleteVolume(volume.id);
     await recomputeBookWords(volume.bookId);
   }
@@ -356,7 +475,12 @@ class BookRepo {
     final total = chapters.fold(0, (sum, c) => sum + c.wordCount);
     final book = await store.book(bookId);
     if (book != null) {
-      await store.saveBook(book.copyWith(wordCount: total));
+      await store.saveBook(
+        book.copyWith(
+          wordCount: total,
+          updatedAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
     }
   }
 

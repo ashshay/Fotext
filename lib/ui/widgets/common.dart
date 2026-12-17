@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 import '../../data/settings.dart';
 import '../chrome.dart';
 import '../theme.dart';
+import 'draft_binding.dart';
 import 'glyphs.dart';
 import 'press_scale.dart';
 
@@ -80,6 +81,7 @@ Future<String?> showFrostedInputDialog(
   String hint = '',
   bool multiline = false,
   String confirmText = '确定',
+  String? draftKey,
 }) {
   return showFloatingDialog<String>(
     context: context,
@@ -89,6 +91,7 @@ Future<String?> showFrostedInputDialog(
       hint: hint,
       multiline: multiline,
       confirmText: confirmText,
+      draftKey: draftKey,
     ),
   );
 }
@@ -100,6 +103,7 @@ class _FrostedInputDialog extends StatefulWidget {
     required this.hint,
     required this.multiline,
     required this.confirmText,
+    this.draftKey,
   });
 
   final String title;
@@ -107,6 +111,7 @@ class _FrostedInputDialog extends StatefulWidget {
   final String hint;
   final bool multiline;
   final String confirmText;
+  final String? draftKey;
 
   @override
   State<_FrostedInputDialog> createState() => _FrostedInputDialogState();
@@ -116,38 +121,77 @@ class _FrostedInputDialogState extends State<_FrostedInputDialog> {
   late final TextEditingController _controller = TextEditingController(
     text: widget.initial,
   );
+  TextDraftBinding? _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.draftKey != null && widget.draftKey!.trim().isNotEmpty) {
+      _draft = TextDraftBinding(
+        store: draftStoreOf(context),
+        key: widget.draftKey,
+        controller: _controller,
+        baseline: widget.initial,
+        onChanged: () {
+          if (mounted) setState(() {});
+        },
+      );
+    }
+  }
 
   @override
   void dispose() {
+    _draft?.dispose();
     _controller.dispose();
     super.dispose();
   }
 
-  void _submit() => Navigator.of(context).pop(_controller.text.trim());
+  void _cancel() {
+    _draft?.clearAndDetach();
+    Navigator.of(context).pop();
+  }
+
+  void _submit() {
+    _draft?.clearAndDetach();
+    Navigator.of(context).pop(_controller.text.trim());
+  }
 
   @override
   Widget build(BuildContext context) {
+    final draft = _draft;
     return AlertDialog(
       title: widget.title,
       hasFields: true,
       actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
+        TextButton(onPressed: _cancel, child: const Text('取消')),
         TextButton(onPressed: _submit, child: Text(widget.confirmText)),
       ],
-      child: TextField(
-        controller: _controller,
-        autofocus: true,
-        minLines: widget.multiline ? 4 : 1,
-        maxLines: widget.multiline ? 10 : 1,
-        keyboardType: widget.multiline ? TextInputType.multiline : null,
-        textInputAction: widget.multiline
-            ? TextInputAction.newline
-            : TextInputAction.done,
-        decoration: InputDecoration(hintText: widget.hint),
-        onSubmitted: widget.multiline ? null : (_) => _submit(),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (draft != null && draft.restored) ...[
+            DraftRestoredBanner(
+              onRestore: () {
+                draft.restoreBaseline();
+                if (mounted) setState(() {});
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            minLines: widget.multiline ? 4 : 1,
+            maxLines: widget.multiline ? 10 : 1,
+            keyboardType: widget.multiline ? TextInputType.multiline : null,
+            textInputAction: widget.multiline
+                ? TextInputAction.newline
+                : TextInputAction.done,
+            decoration: InputDecoration(hintText: widget.hint),
+            onSubmitted: widget.multiline ? null : (_) => _submit(),
+          ),
+        ],
       ),
     );
   }

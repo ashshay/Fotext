@@ -21,6 +21,15 @@ class OpenAiAdapter extends SseAdapterBase {
 
   @override
   Stream<LlmChunk> stream(LlmRequest request, {LlmCancelToken? cancelToken}) {
+    if (!request.stream) {
+      return postJson(
+        url: buildUrl(request.provider),
+        body: buildBody(request),
+        headers: buildHeaders(request.provider, stream: false),
+        parseResponse: parseJsonResponse,
+        cancelToken: cancelToken,
+      );
+    }
     return postSse(
       url: buildUrl(request.provider),
       body: buildBody(request),
@@ -36,10 +45,13 @@ class OpenAiAdapter extends SseAdapterBase {
     return '$base/chat/completions';
   }
 
-  Map<String, String> buildHeaders(ProviderConfig provider) {
+  Map<String, String> buildHeaders(
+    ProviderConfig provider, {
+    bool stream = true,
+  }) {
     final headers = <String, String>{
       'content-type': 'application/json',
-      'accept': 'text/event-stream',
+      'accept': stream ? 'text/event-stream' : 'application/json',
     };
     final key = provider.apiKey.trim();
     if (key.isNotEmpty) headers['authorization'] = 'Bearer $key';
@@ -81,9 +93,10 @@ class OpenAiAdapter extends SseAdapterBase {
     final body = <String, Object?>{
       'model': request.model,
       'messages': messages,
-      'stream': true,
-      // 不带这个 OpenAI 不会在流里发 usage。
-      'stream_options': const <String, Object?>{'include_usage': true},
+      'stream': request.stream,
+      // 不带这个 OpenAI 不会在流里发 usage；非流式响应默认已含 usage。
+      if (request.stream)
+        'stream_options': const <String, Object?>{'include_usage': true},
     };
     final temp = request.effectiveTemperature;
     if (temp != null) body['temperature'] = temp;
@@ -176,9 +189,14 @@ class OpenAiAdapter extends SseAdapterBase {
             choiceDelta['reasoning_content'] ?? choiceDelta['reasoning'],
           );
         } else {
-          // 个别老端点把增量放在 message.content 里。
+          // 个别老端点与非流式响应把正文放在 message 里。
           final message = first['message'];
-          if (message is Map) delta = jsonText(message['content']);
+          if (message is Map) {
+            delta = jsonText(message['content']);
+            reasoning = jsonText(
+              message['reasoning_content'] ?? message['reasoning'],
+            );
+          }
         }
         finish = jsonText(first['finish_reason']);
       }
@@ -217,6 +235,10 @@ class OpenAiAdapter extends SseAdapterBase {
       cachedTokens: cached,
     );
   }
+
+  /// 解析非流式 `/chat/completions` JSON 响应。
+  LlmChunk parseJsonResponse(Map<String, Object?> decoded) =>
+      parseLine(jsonEncode(decoded)) ?? const LlmChunk(done: true);
 
   /// `GET {baseUrl}/models`；非 2xx 或网络故障时抛出中文 [LlmRequestException]。
   @override

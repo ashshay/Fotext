@@ -11,6 +11,7 @@ import '../chrome.dart';
 import '../nav.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
 import 'tavern_chat_page.dart';
 
@@ -315,9 +316,29 @@ class _CharacterEditorState extends State<_CharacterEditor> {
       e.key: TextEditingController(text: e.value),
   };
   late bool _alwaysOn = widget.card?.alwaysOn ?? false;
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'char:${widget.bookId}:${widget.card?.id ?? 'new'}',
+      fields: {
+        'name': _name,
+        'summary': _summary,
+        'keywords': _keywords,
+        for (final slot in CharacterSlot.values) slot.name: _fields[slot]!,
+      },
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _summary.dispose();
     _keywords.dispose();
@@ -348,6 +369,7 @@ class _CharacterEditorState extends State<_CharacterEditor> {
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );
     await widget.repo.saveLoreCard(card);
+    _draft.clearAndDetach();
     if (!mounted) return;
     Navigator.of(context).pop();
     showFrostedToast(context, '已存好「$name」');
@@ -364,6 +386,7 @@ class _CharacterEditorState extends State<_CharacterEditor> {
     );
     if (ok != true || !mounted) return;
     await widget.repo.deleteLoreCard(card.id);
+    _draft.clearAndDetach();
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -381,6 +404,15 @@ class _CharacterEditorState extends State<_CharacterEditor> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_draft.restored) ...[
+              DraftRestoredBanner(
+                onRestore: () {
+                  _draft.restoreBaseline();
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
             TextField(
               controller: _name,
               decoration: const InputDecoration(hintText: '名字'),

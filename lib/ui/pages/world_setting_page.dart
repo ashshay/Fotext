@@ -1,12 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../data/book_repo.dart';
+import '../../data/draft_store.dart';
 import '../../data/models.dart';
+import '../../data/settings.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
 
 /// 世界观的五个格子：都存在 `Book.worldNote` 里，用固定小标题拼起来。
@@ -73,11 +78,18 @@ class WorldSettingPage extends StatefulWidget {
 }
 
 class _WorldSettingPageState extends State<WorldSettingPage> {
+  late final BookRepo _repo = context.read<BookRepo>();
+  late final FotextSettings _settings = context.read<FotextSettings>();
+  late final TextDraftStore? _drafts = draftStoreOf(context);
   final Map<WorldSlot, TextEditingController> _fields = {
     for (final slot in WorldSlot.values) slot: TextEditingController(),
   };
   final TextEditingController _style = TextEditingController();
   final TextEditingController _pov = TextEditingController();
+  final Map<WorldSlot, String> _lastFields = {};
+  String _lastStyle = '';
+  String _lastPov = '';
+  Timer? _saveTimer;
   Book? _book;
   bool _loading = true;
   bool _dirty = false;
@@ -85,11 +97,15 @@ class _WorldSettingPageState extends State<WorldSettingPage> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _drafts?.registerFlusher(_flushAutoSave);
+    unawaited(_load());
   }
 
   @override
   void dispose() {
+    _drafts?.unregisterFlusher(_flushAutoSave);
+    _saveTimer?.cancel();
+    if (_dirty) unawaited(_save(silent: true));
     for (final controller in _fields.values) {
       controller.dispose();
     }
@@ -98,40 +114,80 @@ class _WorldSettingPageState extends State<WorldSettingPage> {
     super.dispose();
   }
 
+  void _flushAutoSave() {
+    _saveTimer?.cancel();
+    if (_dirty) unawaited(_save(silent: true));
+  }
+
+  void _onFieldChanged() {
+    var changed = _style.text != _lastStyle || _pov.text != _lastPov;
+    if (!changed) {
+      for (final slot in WorldSlot.values) {
+        if (_fields[slot]!.text != (_lastFields[slot] ?? '')) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+    _lastStyle = _style.text;
+    _lastPov = _pov.text;
+    for (final slot in WorldSlot.values) {
+      _lastFields[slot] = _fields[slot]!.text;
+    }
+    if (!_dirty && mounted) {
+      setState(() => _dirty = true);
+    } else {
+      _dirty = true;
+    }
+    _saveTimer?.cancel();
+    _saveTimer = Timer(
+      Duration(milliseconds: _settings.autoSaveMs),
+      () => unawaited(_save(silent: true)),
+    );
+  }
+
   Future<void> _load() async {
-    final book = await context.read<BookRepo>().book(widget.bookId);
+    final book = await _repo.book(widget.bookId);
     if (!mounted || book == null) return;
     final parts = splitWorldNote(book.worldNote);
     for (final slot in WorldSlot.values) {
-      _fields[slot]!.text = parts[slot] ?? '';
-      _fields[slot]!.addListener(() => setState(() => _dirty = true));
+      final text = parts[slot] ?? '';
+      _fields[slot]!.text = text;
+      _lastFields[slot] = text;
+      _fields[slot]!.addListener(_onFieldChanged);
     }
     _style.text = book.styleNote;
     _pov.text = book.povNote;
-    _style.addListener(() => setState(() => _dirty = true));
-    _pov.addListener(() => setState(() => _dirty = true));
+    _lastStyle = book.styleNote;
+    _lastPov = book.povNote;
+    _style.addListener(_onFieldChanged);
+    _pov.addListener(_onFieldChanged);
     setState(() {
       _book = book;
       _loading = false;
     });
   }
 
-  Future<void> _save() async {
+  Future<void> _save({bool silent = false}) async {
     final book = _book;
     if (book == null) return;
-    final repo = context.read<BookRepo>();
-    await repo.saveBook(
-      book.copyWith(
-        worldNote: joinWorldNote({
-          for (final e in _fields.entries) e.key: e.value.text,
-        }),
-        styleNote: _style.text.trim(),
-        povNote: _pov.text.trim(),
-      ),
+    _saveTimer?.cancel();
+    final updated = book.copyWith(
+      worldNote: joinWorldNote({
+        for (final e in _fields.entries) e.key: e.value.text,
+      }),
+      styleNote: _style.text.trim(),
+      povNote: _pov.text.trim(),
     );
+    _book = updated;
+    _dirty = false;
+    await _repo.saveBook(updated);
     if (!mounted) return;
-    setState(() => _dirty = false);
-    showFrostedToast(context, '世界观已存好，下一次生成就会用上');
+    setState(() {});
+    if (!silent) {
+      showFrostedToast(context, '世界观已存好，下一次生成就会用上');
+    }
   }
 
   @override

@@ -18,6 +18,7 @@ import '../chrome.dart';
 import '../nav.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
 import '../widgets/tavern_avatar.dart';
 import 'tavern_assets_pages.dart';
@@ -218,6 +219,7 @@ class _TavernCharacterPageState extends State<TavernCharacterPage> {
           context,
           title: '重命名对话存档',
           initial: chat.title,
+          draftKey: 'st_chat_rename:${chat.id}',
         );
         if (name != null && name.isNotEmpty) {
           await repo.saveChat(chat.copyWith(title: name));
@@ -676,9 +678,37 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
   );
   late String _avatarPath = widget.character?.avatarPath ?? '';
   late double _talkativeness = widget.character?.talkativeness ?? 0.5;
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'st_char:${widget.character?.id ?? 'new'}',
+      fields: {
+        'name': _name,
+        'nickname': _nickname,
+        'desc': _desc,
+        'personality': _personality,
+        'scenario': _scenario,
+        'firstMes': _firstMes,
+        'examples': _examples,
+        'sysPrompt': _sysPrompt,
+        'phi': _phi,
+        'tags': _tags,
+        'creator': _creator,
+        'notes': _notes,
+      },
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _nickname.dispose();
     _desc.dispose();
@@ -757,6 +787,7 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
       updatedAt: now,
     );
     await context.read<TavernRepo>().saveCharacter(char);
+    _draft.clearAndDetach();
     if (!mounted) return;
     context.read<ChromeController>().requestTavernRefresh();
     Navigator.of(context).pop(char);
@@ -775,6 +806,15 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
           pageBottomInset(context),
         ),
         children: [
+          if (_draft.restored) ...[
+            DraftRestoredBanner(
+              onRestore: () {
+                _draft.restoreBaseline();
+                if (mounted) setState(() {});
+              },
+            ),
+            const SizedBox(height: 10),
+          ],
           FrostedCard(
             child: Row(
               children: [
@@ -868,6 +908,8 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
                           title: '新增备选开场白',
                           hint: '开局时可在第 0 楼左右滑动切换',
                           multiline: true,
+                          draftKey:
+                              'st_char_alt:${widget.character?.id ?? 'new'}:new',
                         );
                         if (text != null && text.isNotEmpty) {
                           setState(() => _altGreetings.add(text));
@@ -897,6 +939,8 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
                         title: '备选开场白 #${i + 1}',
                         initial: _altGreetings[i],
                         multiline: true,
+                        draftKey:
+                            'st_char_alt:${widget.character?.id ?? 'new'}:$i',
                       );
                       if (edited == null) return;
                       setState(() {

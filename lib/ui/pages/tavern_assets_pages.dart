@@ -18,6 +18,7 @@ import '../../data/tavern_repo.dart';
 import '../nav.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
 import '../widgets/tavern_avatar.dart';
 
@@ -200,9 +201,24 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
       widget.persona?.injectionPosition ?? StPersonaPosition.inPrompt;
   late bool _isDefault = widget.persona?.isDefault ?? false;
   late String _avatarPath = widget.persona?.avatarPath ?? '';
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'st_persona:${widget.persona?.id ?? 'new'}',
+      fields: {'name': _name, 'desc': _desc, 'depth': _depth},
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _desc.dispose();
     _depth.dispose();
@@ -247,6 +263,7 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );
     await widget.repo.savePersona(next);
+    _draft.clearAndDetach();
     widget.onSaved(next);
     if (mounted) Navigator.of(context).pop();
   }
@@ -262,6 +279,7 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
     );
     if (ok != true || !mounted) return;
     await widget.repo.deletePersona(p.id);
+    _draft.clearAndDetach();
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -274,7 +292,10 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
         if (widget.persona != null)
           TextButton(onPressed: _delete, child: const Text('删除')),
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () {
+            _draft.clearAndDetach();
+            Navigator.of(context).pop();
+          },
           child: const Text('取消'),
         ),
         TextButton(onPressed: _save, child: const Text('保存')),
@@ -283,6 +304,15 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_draft.restored) ...[
+              DraftRestoredBanner(
+                onRestore: () {
+                  _draft.restoreBaseline();
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
             Row(
               children: [
                 GestureDetector(
@@ -430,6 +460,7 @@ class _TavernPresetsPageState extends State<TavernPresetsPage> {
       context,
       title: '新建对话预设',
       hint: '预设名称，例如：Claude 长篇细腻风',
+      draftKey: 'st_preset:new_name',
     );
     if (name == null || name.trim().isEmpty || !mounted) return;
     final base = _presets.first;
@@ -601,9 +632,35 @@ class _TavernPresetEditorPageState extends State<TavernPresetEditorPage> {
   late final TextEditingController _repPen = TextEditingController(
     text: widget.preset.sampling.repetitionPenalty?.toString() ?? '',
   );
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'st_preset:${widget.preset.id}',
+      fields: {
+        'name': _name,
+        'context': _context,
+        'maxTokens': _maxTokens,
+        'prefill': _prefill,
+        'topP': _topP,
+        'topK': _topK,
+        'minP': _minP,
+        'freqPen': _freqPen,
+        'presPen': _presPen,
+        'repPen': _repPen,
+      },
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _context.dispose();
     _maxTokens.dispose();
@@ -648,6 +705,7 @@ class _TavernPresetEditorPageState extends State<TavernPresetEditorPage> {
   Future<void> _save() async {
     final next = _collect();
     await context.read<TavernRepo>().savePreset(next);
+    _draft.commitBaseline();
     if (!mounted) return;
     setState(() => _preset = next);
     showFrostedToast(context, '预设已保存');
@@ -680,6 +738,7 @@ class _TavernPresetEditorPageState extends State<TavernPresetEditorPage> {
     );
     if (ok != true || !mounted) return;
     await context.read<TavernRepo>().deletePreset(_preset.id);
+    _draft.clearAndDetach();
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -688,6 +747,7 @@ class _TavernPresetEditorPageState extends State<TavernPresetEditorPage> {
       context,
       title: '新增提示词条目',
       hint: '名称，例如：文风约束 / 状态栏规则',
+      draftKey: 'st_block_new:${_preset.id}',
     );
     if (name == null || name.trim().isEmpty || !mounted) return;
     final id = newId('blk');
@@ -716,7 +776,7 @@ class _TavernPresetEditorPageState extends State<TavernPresetEditorPage> {
     }
     final updated = await showFloatingDialog<StPromptBlock>(
       context: context,
-      child: _PromptBlockDialog(block: block),
+      child: _PromptBlockDialog(presetId: _preset.id, block: block),
     );
     if (updated == null || !mounted) return;
     setState(() {
@@ -767,6 +827,15 @@ class _TavernPresetEditorPageState extends State<TavernPresetEditorPage> {
           pageBottomInset(context),
         ),
         children: [
+          if (_draft.restored) ...[
+            DraftRestoredBanner(
+              onRestore: () {
+                _draft.restoreBaseline();
+                if (mounted) setState(() {});
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
           const FrostedSectionTitle('基本与采样参数'),
           FrostedCard(
             child: Column(
@@ -1084,8 +1153,9 @@ class _TavernPresetEditorPageState extends State<TavernPresetEditorPage> {
 }
 
 class _PromptBlockDialog extends StatefulWidget {
-  const _PromptBlockDialog({required this.block});
+  const _PromptBlockDialog({required this.presetId, required this.block});
 
+  final String presetId;
   final StPromptBlock block;
 
   @override
@@ -1104,9 +1174,24 @@ class _PromptBlockDialogState extends State<_PromptBlockDialog> {
   );
   late LlmRole _role = widget.block.role;
   late bool _inChat = widget.block.isInChat;
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'st_block:${widget.presetId}:${widget.block.identifier}',
+      fields: {'name': _name, 'content': _content, 'depth': _depth},
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _content.dispose();
     _depth.dispose();
@@ -1120,24 +1205,30 @@ class _PromptBlockDialogState extends State<_PromptBlockDialog> {
       hasFields: true,
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () {
+            _draft.clearAndDetach();
+            Navigator.of(context).pop();
+          },
           child: const Text('取消'),
         ),
         TextButton(
-          onPressed: () => Navigator.of(context).pop(
-            widget.block.copyWith(
-              name: _name.text.trim().isEmpty
-                  ? widget.block.name
-                  : _name.text.trim(),
-              content: _content.text,
-              role: _role,
-              injectionPosition: _inChat ? 1 : 0,
-              injectionDepth: (int.tryParse(_depth.text.trim()) ?? 4).clamp(
-                0,
-                999,
+          onPressed: () {
+            _draft.clearAndDetach();
+            Navigator.of(context).pop(
+              widget.block.copyWith(
+                name: _name.text.trim().isEmpty
+                    ? widget.block.name
+                    : _name.text.trim(),
+                content: _content.text,
+                role: _role,
+                injectionPosition: _inChat ? 1 : 0,
+                injectionDepth: (int.tryParse(_depth.text.trim()) ?? 4).clamp(
+                  0,
+                  999,
+                ),
               ),
-            ),
-          ),
+            );
+          },
           child: const Text('确定'),
         ),
       ],
@@ -1145,6 +1236,15 @@ class _PromptBlockDialogState extends State<_PromptBlockDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_draft.restored) ...[
+              DraftRestoredBanner(
+                onRestore: () {
+                  _draft.restoreBaseline();
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
             TextField(
               controller: _name,
               decoration: const InputDecoration(hintText: '块名称'),
@@ -1281,6 +1381,7 @@ class _TavernLorebooksPageState extends State<TavernLorebooksPage> {
       context,
       title: '新建世界书',
       hint: '世界书名称',
+      draftKey: 'st_wi:new_name',
     );
     if (name == null || name.trim().isEmpty || !mounted) return;
     final book = StLorebook(
@@ -1705,9 +1806,33 @@ class _LoreEntryDialogState extends State<_LoreEntryDialog> {
       widget.entry?.position ?? StLorePosition.beforeChar;
   late StSelectiveLogic _logic =
       widget.entry?.selectiveLogic ?? StSelectiveLogic.andAny;
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'st_lore_entry:${widget.lorebookId}:${widget.entry?.id ?? 'new'}',
+      fields: {
+        'name': _name,
+        'keys': _keys,
+        'secKeys': _secKeys,
+        'content': _content,
+        'order': _order,
+        'depth': _depth,
+        'prob': _prob,
+        'sticky': _sticky,
+      },
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _keys.dispose();
     _secKeys.dispose();
@@ -1746,6 +1871,7 @@ class _LoreEntryDialogState extends State<_LoreEntryDialog> {
       sticky: (int.tryParse(_sticky.text.trim()) ?? 0).clamp(0, 99),
     );
     await widget.repo.saveLoreEntry(next);
+    _draft.clearAndDetach();
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -1759,12 +1885,16 @@ class _LoreEntryDialogState extends State<_LoreEntryDialog> {
           TextButton(
             onPressed: () async {
               await widget.repo.deleteLoreEntry(widget.entry!.id);
+              _draft.clearAndDetach();
               if (context.mounted) Navigator.of(context).pop();
             },
             child: const Text('删除'),
           ),
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () {
+            _draft.clearAndDetach();
+            Navigator.of(context).pop();
+          },
           child: const Text('取消'),
         ),
         TextButton(onPressed: _save, child: const Text('保存')),
@@ -1773,6 +1903,15 @@ class _LoreEntryDialogState extends State<_LoreEntryDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_draft.restored) ...[
+              DraftRestoredBanner(
+                onRestore: () {
+                  _draft.restoreBaseline();
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
             TextField(
               controller: _name,
               decoration: const InputDecoration(hintText: '条目备注名'),
@@ -2178,9 +2317,30 @@ class _RegexEditorDialogState extends State<_RegexEditorDialog> {
   late bool _onWi =
       widget.script?.placement.contains(StRegexScript.placementWorldInfo) ??
       false;
+  late final FormDraftBinding _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'st_regex:${widget.characterId}:${widget.script?.id ?? 'new'}',
+      fields: {
+        'name': _name,
+        'find': _find,
+        'replace': _replace,
+        'minDepth': _minDepth,
+        'maxDepth': _maxDepth,
+      },
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _find.dispose();
     _replace.dispose();
@@ -2214,6 +2374,7 @@ class _RegexEditorDialogState extends State<_RegexEditorDialog> {
 
   Future<void> _save() async {
     await widget.repo.saveRegexScript(_buildDraft());
+    _draft.clearAndDetach();
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -2236,12 +2397,16 @@ class _RegexEditorDialogState extends State<_RegexEditorDialog> {
           TextButton(
             onPressed: () async {
               await widget.repo.deleteRegexScript(widget.script!.id);
+              _draft.clearAndDetach();
               if (context.mounted) Navigator.of(context).pop();
             },
             child: const Text('删除'),
           ),
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () {
+            _draft.clearAndDetach();
+            Navigator.of(context).pop();
+          },
           child: const Text('取消'),
         ),
         TextButton(onPressed: _save, child: const Text('保存')),
@@ -2250,6 +2415,15 @@ class _RegexEditorDialogState extends State<_RegexEditorDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_draft.restored) ...[
+              DraftRestoredBanner(
+                onRestore: () {
+                  _draft.restoreBaseline();
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
             TextField(
               controller: _name,
               decoration: const InputDecoration(hintText: '脚本名'),
@@ -2413,15 +2587,25 @@ class _TavernGroupEditorPageState extends State<TavernGroupEditorPage> {
       widget.group?.strategy ?? StGroupStrategy.natural;
   late bool _allowSelf = widget.group?.allowSelfResponse ?? false;
   bool _loading = true;
+  late final FormDraftBinding _draft;
 
   @override
   void initState() {
     super.initState();
+    _draft = FormDraftBinding(
+      store: draftStoreOf(context),
+      key: 'st_group:${widget.group?.id ?? 'new'}',
+      fields: {'name': _name, 'desc': _desc},
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
     _load();
   }
 
   @override
   void dispose() {
+    _draft.dispose();
     _name.dispose();
     _desc.dispose();
     super.dispose();
@@ -2460,6 +2644,7 @@ class _TavernGroupEditorPageState extends State<TavernGroupEditorPage> {
       updatedAt: now,
     );
     await context.read<TavernRepo>().saveGroup(group);
+    _draft.clearAndDetach();
     if (!mounted) return;
     Navigator.of(context).pop(group);
   }
@@ -2483,6 +2668,7 @@ class _TavernGroupEditorPageState extends State<TavernGroupEditorPage> {
               );
               if (ok != true || !mounted) return;
               await repo.deleteGroup(widget.group!.id);
+              _draft.clearAndDetach();
               if (mounted) navigator.pop();
             },
             tooltip: '删除群聊',
@@ -2499,6 +2685,15 @@ class _TavernGroupEditorPageState extends State<TavernGroupEditorPage> {
                 pageBottomInset(context),
               ),
               children: [
+                if (_draft.restored) ...[
+                  DraftRestoredBanner(
+                    onRestore: () {
+                      _draft.restoreBaseline();
+                      if (mounted) setState(() {});
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 FrostedCard(
                   child: Column(
                     children: [

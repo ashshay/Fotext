@@ -151,53 +151,206 @@ class ProviderConfig {
   );
 }
 
-/// 四路任务分工：正文、剧情推演、后台总结、酒馆对话各挑一个模型。
+/// 按任务细分的模型路由槽位：让写作、润色、推理、共创对话、章节梗概、
+/// 章节标题、酒馆对话与酒馆摘要均可独立选模型，留空时自动沿回退链跟随。
+enum ModelRouteSlot {
+  text('正文模型', '正文', '写全章 / 续写 / 自由写作（也是其他槽位留空时的默认兜底）'),
+  polish('润色改写模型', '润色', '润色 / 扩写 / 精简 / 润色对白 / 酒馆对话改写落章'),
+  reasoning('推理模型', '推理', '给走向 / 整章审稿；留空跟随正文模型'),
+  chat('共创对话模型', '对话', '编辑器侧边跟书 AI 多轮对话；留空跟随正文模型'),
+  summary('章节梗概模型', '梗概', '章节梗概总结与写前静默生成梗概；留空跟随正文模型'),
+  title('章节标题模型', '标题', 'AI 生成章节候选标题；留空跟随梗概 / 正文模型'),
+  tavern('酒馆模型', '酒馆', '酒馆角色扮演回复 / 续写 / 代写；留空跟随正文模型'),
+  tavernSummary('酒馆摘要模型', '酒馆摘要', '酒馆长对话滚动摘要；留空跟随梗概 / 酒馆模型');
+
+  const ModelRouteSlot(this.label, this.shortLabel, this.description);
+
+  final String label;
+  final String shortLabel;
+  final String description;
+}
+
+/// 按任务分工的模型路由：仅填正文模型即可全站可用，其余槽位按需单独覆盖。
 class ModelRoute {
   const ModelRoute({
     this.text = '',
+    this.polish = '',
     this.reasoning = '',
+    this.chat = '',
     this.summary = '',
+    this.title = '',
     this.tavern = '',
+    this.tavernSummary = '',
   });
 
-  /// `providerId::model`；空表示还没有配置。
+  /// `providerId::model`；空表示还没有配置（将按槽位回退链跟随）。
   final String text;
+  final String polish;
   final String reasoning;
+  final String chat;
   final String summary;
+  final String title;
 
   /// 酒馆角色扮演主力路由；空时回退到 [text]。
   final String tavern;
+  final String tavernSummary;
 
   bool get isEmpty =>
-      text.isEmpty && reasoning.isEmpty && summary.isEmpty && tavern.isEmpty;
+      text.isEmpty &&
+      polish.isEmpty &&
+      reasoning.isEmpty &&
+      chat.isEmpty &&
+      summary.isEmpty &&
+      title.isEmpty &&
+      tavern.isEmpty &&
+      tavernSummary.isEmpty;
 
   /// 实际用于酒馆对话的路由：没单配时自动借用正文模型。
   String get effectiveTavern => tavern.isNotEmpty ? tavern : text;
 
+  /// 读取某槽位显式保存的原始路由（未单独指定时为空串）。
+  String rawFor(ModelRouteSlot slot) => switch (slot) {
+    ModelRouteSlot.text => text.trim(),
+    ModelRouteSlot.polish => polish.trim(),
+    ModelRouteSlot.reasoning => reasoning.trim(),
+    ModelRouteSlot.chat => chat.trim(),
+    ModelRouteSlot.summary => summary.trim(),
+    ModelRouteSlot.title => title.trim(),
+    ModelRouteSlot.tavern => tavern.trim(),
+    ModelRouteSlot.tavernSummary => tavernSummary.trim(),
+  };
+
+  List<ModelRouteSlot> _fallbackChain(ModelRouteSlot slot) => switch (slot) {
+    ModelRouteSlot.text => const [
+      ModelRouteSlot.text,
+      ModelRouteSlot.reasoning,
+      ModelRouteSlot.summary,
+      ModelRouteSlot.tavern,
+    ],
+    ModelRouteSlot.polish => const [
+      ModelRouteSlot.polish,
+      ModelRouteSlot.text,
+      ModelRouteSlot.reasoning,
+      ModelRouteSlot.summary,
+      ModelRouteSlot.tavern,
+    ],
+    ModelRouteSlot.reasoning => const [
+      ModelRouteSlot.reasoning,
+      ModelRouteSlot.text,
+      ModelRouteSlot.summary,
+      ModelRouteSlot.tavern,
+    ],
+    ModelRouteSlot.chat => const [
+      ModelRouteSlot.chat,
+      ModelRouteSlot.text,
+      ModelRouteSlot.reasoning,
+      ModelRouteSlot.summary,
+      ModelRouteSlot.tavern,
+    ],
+    ModelRouteSlot.summary => const [
+      ModelRouteSlot.summary,
+      ModelRouteSlot.text,
+      ModelRouteSlot.reasoning,
+      ModelRouteSlot.tavern,
+    ],
+    ModelRouteSlot.title => const [
+      ModelRouteSlot.title,
+      ModelRouteSlot.summary,
+      ModelRouteSlot.text,
+      ModelRouteSlot.reasoning,
+      ModelRouteSlot.tavern,
+    ],
+    ModelRouteSlot.tavern => const [ModelRouteSlot.tavern, ModelRouteSlot.text],
+    ModelRouteSlot.tavernSummary => const [
+      ModelRouteSlot.tavernSummary,
+      ModelRouteSlot.summary,
+      ModelRouteSlot.tavern,
+      ModelRouteSlot.text,
+    ],
+  };
+
+  /// 按各业务入口的真实回退顺序解析某槽位实际生效的路由。
+  String effectiveFor(ModelRouteSlot slot) {
+    for (final candidate in _fallbackChain(slot)) {
+      final value = rawFor(candidate);
+      if (value.isNotEmpty) return value;
+    }
+    return '';
+  }
+
+  /// 当前槽位实际借用的是哪一个上游槽位；若已单独指定或整链为空则返回 null。
+  ModelRouteSlot? fallbackSourceFor(ModelRouteSlot slot) {
+    if (rawFor(slot).isNotEmpty) return null;
+    for (final candidate in _fallbackChain(slot).skip(1)) {
+      if (rawFor(candidate).isNotEmpty) return candidate;
+    }
+    return null;
+  }
+
+  /// 若清除 [slot] 的单独指定，是否仍有上游兜底路由可用。
+  bool hasFallbackWithout(ModelRouteSlot slot) {
+    if (slot == ModelRouteSlot.text) return false;
+    for (final candidate in _fallbackChain(slot).skip(1)) {
+      if (rawFor(candidate).isNotEmpty) return true;
+    }
+    return false;
+  }
+
+  /// 当前槽位是否未单独指定而正在借用其他槽位。
+  bool isFallbackFor(ModelRouteSlot slot) => fallbackSourceFor(slot) != null;
+
+  /// 返回更新指定槽位后的新 [ModelRoute]。
+  ModelRoute withSlot(ModelRouteSlot slot, String route) => switch (slot) {
+    ModelRouteSlot.text => copyWith(text: route),
+    ModelRouteSlot.polish => copyWith(polish: route),
+    ModelRouteSlot.reasoning => copyWith(reasoning: route),
+    ModelRouteSlot.chat => copyWith(chat: route),
+    ModelRouteSlot.summary => copyWith(summary: route),
+    ModelRouteSlot.title => copyWith(title: route),
+    ModelRouteSlot.tavern => copyWith(tavern: route),
+    ModelRouteSlot.tavernSummary => copyWith(tavernSummary: route),
+  };
+
   ModelRoute copyWith({
     String? text,
+    String? polish,
     String? reasoning,
+    String? chat,
     String? summary,
+    String? title,
     String? tavern,
+    String? tavernSummary,
   }) => ModelRoute(
     text: text ?? this.text,
+    polish: polish ?? this.polish,
     reasoning: reasoning ?? this.reasoning,
+    chat: chat ?? this.chat,
     summary: summary ?? this.summary,
+    title: title ?? this.title,
     tavern: tavern ?? this.tavern,
+    tavernSummary: tavernSummary ?? this.tavernSummary,
   );
 
   Map<String, Object?> toJson() => {
     'text': text,
+    'polish': polish,
     'reasoning': reasoning,
+    'chat': chat,
     'summary': summary,
+    'title': title,
     'tavern': tavern,
+    'tavernSummary': tavernSummary,
   };
 
   static ModelRoute fromJson(Map<String, Object?>? json) => ModelRoute(
     text: '${json?['text'] ?? ''}',
+    polish: '${json?['polish'] ?? ''}',
     reasoning: '${json?['reasoning'] ?? ''}',
+    chat: '${json?['chat'] ?? ''}',
     summary: '${json?['summary'] ?? ''}',
+    title: '${json?['title'] ?? ''}',
     tavern: '${json?['tavern'] ?? ''}',
+    tavernSummary: '${json?['tavernSummary'] ?? ''}',
   );
 }
 
@@ -246,6 +399,14 @@ class LlmChunk {
   final String? error;
 
   bool get hasUsage => promptTokens > 0 || completionTokens > 0;
+
+  /// 是否包含有效生成内容（用于流式无输出空闲超时重置；心跳与纯用量块不算）。
+  bool get hasOutput => delta.isNotEmpty || reasoning.isNotEmpty;
+
+  /// 服务端提示缓存命中率（0.0–1.0）；未上报输入或无命中时返回 null。
+  double? get cacheHitRatio => (promptTokens > 0 && cachedTokens > 0)
+      ? (cachedTokens / promptTokens).clamp(0.0, 1.0)
+      : null;
 
   /// 是否因为达到 `max_tokens` 长度上限而被模型截断（兼容 OpenAI / Anthropic / Gemini）。
   bool get isTruncated {
@@ -483,6 +644,7 @@ class LlmRequest {
     this.thinkingLevel = ThinkingLevel.auto,
     this.sampling = const LlmSamplingParams(),
     this.postProcessing = PromptPostProcessing.none,
+    this.stream = true,
   });
 
   final ProviderConfig provider;
@@ -500,6 +662,9 @@ class LlmRequest {
   final ThinkingLevel thinkingLevel;
   final LlmSamplingParams sampling;
   final PromptPostProcessing postProcessing;
+
+  /// 为 false 时改走非流式完整 JSON 响应（适合不稳定的中转站或代理）。
+  final bool stream;
 
   /// 兼容旧调用点：优先 `temperature` 字段，否则退回 `sampling.temperature`。
   double? get effectiveTemperature => temperature ?? sampling.temperature;

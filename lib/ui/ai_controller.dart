@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../core/context_packer.dart';
@@ -6,6 +8,7 @@ import '../core/llm/provider_models.dart';
 import '../core/st/regex_pipeline.dart';
 import '../core/text_diff.dart';
 import '../data/book_repo.dart';
+import '../data/draft_store.dart';
 import '../data/settings.dart';
 
 /// 一次 AI 动作的类型：决定提示词、默认字数档位、是否要思维链、以及结果落在哪里。
@@ -25,6 +28,25 @@ enum AiTaskKind {
   const AiTaskKind(this.label);
 
   final String label;
+
+  /// 该写作任务对应的模型路由槽位（均可在设置或弹窗内独立分选）。
+  ModelRouteSlot get routeSlot => switch (this) {
+    AiTaskKind.polish ||
+    AiTaskKind.expand ||
+    AiTaskKind.condense ||
+    AiTaskKind.dialogue => ModelRouteSlot.polish,
+    AiTaskKind.brainstorm || AiTaskKind.review => ModelRouteSlot.reasoning,
+    AiTaskKind.summary => ModelRouteSlot.summary,
+    AiTaskKind.generateTitle => ModelRouteSlot.title,
+    AiTaskKind.fullChapter ||
+    AiTaskKind.continueWriting ||
+    AiTaskKind.custom => ModelRouteSlot.text,
+  };
+
+  static AiTaskKind byName(String name) => AiTaskKind.values.firstWhere(
+    (k) => k.name == name,
+    orElse: () => AiTaskKind.continueWriting,
+  );
 
   /// 是否要整章替换（而不是「处理选中段 / 顺接」）。
   bool get replacesChapter => this == AiTaskKind.fullChapter;
@@ -148,8 +170,15 @@ class AiSuggestion {
     this.usage = const LlmChunk(done: true),
     this.streaming = false,
     this.cancelled = false,
+    this.timedOut = false,
     this.error = '',
     this.blocks = const [],
+    this.model = '',
+    this.systemSent = '',
+    this.userSent = '',
+    this.autoContinueRound = 0,
+    this.maxAutoContinueRounds = 0,
+    this.restoredFromCheckpoint = false,
   });
 
   final AiTaskKind kind;
@@ -169,10 +198,27 @@ class AiSuggestion {
 
   /// 是否由用户手动点「停止」中止。
   final bool cancelled;
+
+  /// 是否因长时间无有效输出被自动中止。
+  final bool timedOut;
   final String error;
 
   /// 这次实际喂进去的上下文块（「上下文 6.4k」胶囊用它）。
   final List<ContextBlock> blocks;
+
+  /// 本次实际调用的模型标识。
+  final String model;
+
+  /// 本次实际发送的系统提示词与用户提示词（供三级「提交日志」检视）。
+  final String systemSent;
+  final String userSent;
+
+  /// 当前处于自动抗截断第几轮续接（0 表示首轮）。
+  final int autoContinueRound;
+  final int maxAutoContinueRounds;
+
+  /// 是否从本地断流检查点恢复。
+  final bool restoredFromCheckpoint;
 
   bool get isEmpty => text.trim().isEmpty;
   bool get hasReasoning => reasoning.trim().isNotEmpty;
@@ -180,7 +226,7 @@ class AiSuggestion {
 
   /// 供 UI 直接展示的截断 / 异常中断提醒（正常完成、手动停止或流式进行中返回空串）。
   String get abnormalWarning {
-    if (streaming || cancelled || error.isNotEmpty) return '';
+    if (streaming || cancelled || timedOut || error.isNotEmpty) return '';
     final fromReason = usage.abnormalFinishWarning;
     if (fromReason.isNotEmpty) return fromReason;
     // 流在未收到任何 finishReason 时就断开且已有部分正文，提示可能断流截断。
@@ -199,8 +245,15 @@ class AiSuggestion {
     String? reasoning,
     bool? streaming,
     bool? cancelled,
+    bool? timedOut,
     String? error,
     LlmChunk? usage,
+    String? model,
+    String? systemSent,
+    String? userSent,
+    int? autoContinueRound,
+    int? maxAutoContinueRounds,
+    bool? restoredFromCheckpoint,
   }) => AiSuggestion(
     kind: kind,
     target: target,
@@ -211,8 +264,17 @@ class AiSuggestion {
     usage: usage ?? this.usage,
     streaming: streaming ?? this.streaming,
     cancelled: cancelled ?? this.cancelled,
+    timedOut: timedOut ?? this.timedOut,
     error: error ?? this.error,
     blocks: blocks,
+    model: model ?? this.model,
+    systemSent: systemSent ?? this.systemSent,
+    userSent: userSent ?? this.userSent,
+    autoContinueRound: autoContinueRound ?? this.autoContinueRound,
+    maxAutoContinueRounds:
+        maxAutoContinueRounds ?? this.maxAutoContinueRounds,
+    restoredFromCheckpoint:
+        restoredFromCheckpoint ?? this.restoredFromCheckpoint,
   );
 }
 
@@ -221,15 +283,27 @@ class AiSuggestion {
 /// 它不做上下文拼装——拼装是 [packContext] 的活，调用方把拼好的 [ContextPack]
 /// 递进来。这样同一个控制器既能服务划词润色，也能服务右栏的整章审稿。
 class AiController extends ChangeNotifier {
-  AiController({required this.llm, required this.settings, required this.repo});
+  AiController({
+    required this.llm,
+    required this.settings,
+    required this.repo,
+    this.idleTimeout = defaultLlmIdleTimeout,
+    this.checkpointInterval = const Duration(milliseconds: 500),
+    this.maxAutoContinueRounds = 2,
+  });
 
   final LlmClient llm;
   final FotextSettings settings;
   final BookRepo repo;
+  final Duration idleTimeout;
+  final Duration checkpointInterval;
+  final int maxAutoContinueRounds;
 
   AiSuggestion? _current;
   LlmCancelToken? _cancel;
   String _route = '';
+  String _checkpointScope = '';
+  DateTime _lastCheckpointAt = DateTime.fromMillisecondsSinceEpoch(0);
   String _lastPromptOverride = '';
   String _lastSystemOverride = '';
   String _lastUserOverride = '';
@@ -248,29 +322,78 @@ class AiController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 三路分工里挑一条：没配就依次兜底，避免只配了单路模型时报错。
+  /// 四路分工里挑一条：没配就依次兜底，避免只配了单路模型时报错。
   String routeFor(AiTaskKind kind) {
-    final route = settings.modelRoute;
-    final preferred = switch (kind) {
-      AiTaskKind.brainstorm || AiTaskKind.review =>
-        route.reasoning.isNotEmpty ? route.reasoning : route.text,
-      AiTaskKind.summary || AiTaskKind.generateTitle =>
-        route.summary.isNotEmpty ? route.summary : route.text,
-      _ => route.text,
-    };
-    if (preferred.isNotEmpty) return preferred;
-    if (route.text.isNotEmpty) return route.text;
-    if (route.reasoning.isNotEmpty) return route.reasoning;
-    if (route.summary.isNotEmpty) return route.summary;
-    if (route.tavern.isNotEmpty) return route.tavern;
-    return _route;
+    final resolved = settings.modelRoute.effectiveFor(kind.routeSlot);
+    return resolved.isNotEmpty ? resolved : _route;
   }
 
-  bool get hasRoute =>
-      settings.modelRoute.text.isNotEmpty ||
-      settings.modelRoute.reasoning.isNotEmpty ||
-      settings.modelRoute.summary.isNotEmpty ||
-      settings.modelRoute.tavern.isNotEmpty;
+  bool get hasRoute => !settings.modelRoute.isEmpty;
+
+  /// 读取某作用域（如 `chapter:<id>`）尚未处理的 AI 生成检查点。
+  GenerationCheckpoint? readCheckpoint(String scopeKey) =>
+      settings.drafts.readCheckpoint(scopeKey);
+
+  /// 恢复本地检查点到当前审阅卡，供用户采纳、插入、继续补完或放弃（不重调模型）。
+  bool restoreCheckpoint(String scopeKey, {required int insertAt}) {
+    final ckpt = settings.drafts.readCheckpoint(scopeKey);
+    if (ckpt == null) return false;
+    _cancel?.cancel();
+    _checkpointScope = scopeKey;
+    final kind = AiTaskKind.byName(ckpt.kind);
+    final at = insertAt < 0 ? 0 : insertAt;
+    _current = AiSuggestion(
+      kind: kind,
+      target: '',
+      text: ckpt.text,
+      reasoning: ckpt.reasoning,
+      start: kind.replacesChapter ? 0 : at,
+      end: at,
+      streaming: false,
+      cancelled: ckpt.interrupted && ckpt.reason.isEmpty,
+      error: ckpt.reason,
+      model: ckpt.model,
+      restoredFromCheckpoint: true,
+    );
+    notifyListeners();
+    return true;
+  }
+
+  /// 丢弃某作用域的本地检查点。
+  Future<void> dismissCheckpoint(String scopeKey) =>
+      settings.drafts.removeCheckpoint(scopeKey);
+
+  void _maybeSaveCheckpoint(
+    AiSuggestion suggestion, {
+    required bool force,
+    required bool interrupted,
+    String reason = '',
+  }) {
+    final scope = _checkpointScope;
+    if (scope.isEmpty) return;
+    if (suggestion.text.trim().isEmpty && suggestion.reasoning.trim().isEmpty) {
+      return;
+    }
+    final now = DateTime.now();
+    if (!force && now.difference(_lastCheckpointAt) < checkpointInterval) {
+      return;
+    }
+    _lastCheckpointAt = now;
+    unawaited(
+      settings.drafts.saveCheckpoint(
+        GenerationCheckpoint(
+          scopeKey: scope,
+          kind: suggestion.kind.name,
+          text: suggestion.text,
+          reasoning: suggestion.reasoning,
+          model: suggestion.model,
+          interrupted: interrupted,
+          reason: reason,
+          updatedAt: now.millisecondsSinceEpoch,
+        ),
+      ),
+    );
+  }
 
   /// 发一次请求。流式期间每来一块就 notify，UI 直接重建审阅卡。
   ///
@@ -287,6 +410,7 @@ class AiController extends ChangeNotifier {
     String userOverride = '',
     bool thinking = false,
     int? maxTokens,
+    String? checkpointScope,
   }) async {
     final route = routeFor(kind);
     if (route.isEmpty) {
@@ -298,13 +422,14 @@ class AiController extends ChangeNotifier {
         start: start,
         end: end,
         streaming: false,
-        error: '还没有选择模型：去「我的 → AI 服务商与模型」填一个 Key',
+        error: '还没有选择${kind.routeSlot.label}：去「我的 → AI 服务商与模型」填一个 Key',
         blocks: pack.blocks,
       );
       notifyListeners();
       return;
     }
     _route = route;
+    if (checkpointScope != null) _checkpointScope = checkpointScope;
     _lastPromptOverride = promptOverride;
     _lastSystemOverride = systemOverride;
     _lastUserOverride = userOverride;
@@ -313,6 +438,15 @@ class AiController extends ChangeNotifier {
     _cancel?.cancel();
     final cancel = LlmCancelToken();
     _cancel = cancel;
+    final modelName = RouteTarget.parse(route)?.model ?? route;
+    final system = systemOverride.trim().isNotEmpty
+        ? systemOverride.trim()
+        : (promptOverride.isEmpty
+              ? pack.system
+              : '${pack.system}\n\n## 本次指令\n$promptOverride');
+    final userMsg = userOverride.trim().isNotEmpty
+        ? userOverride.trim()
+        : pack.userMessage;
     var base = AiSuggestion(
       kind: kind,
       target: target,
@@ -323,67 +457,59 @@ class AiController extends ChangeNotifier {
       usage: const LlmChunk(),
       streaming: true,
       cancelled: false,
+      timedOut: false,
       blocks: pack.blocks,
+      model: modelName,
+      systemSent: system,
+      userSent: userMsg,
+      autoContinueRound: 0,
+      maxAutoContinueRounds: settings.aiAutoContinue
+          ? maxAutoContinueRounds
+          : 0,
     );
     _current = base;
     notifyListeners();
 
-    final system = systemOverride.trim().isNotEmpty
-        ? systemOverride.trim()
-        : (promptOverride.isEmpty
-              ? pack.system
-              : '${pack.system}\n\n## 本次指令\n$promptOverride');
-    final userMsg = userOverride.trim().isNotEmpty
-        ? userOverride.trim()
-        : pack.userMessage;
     final effectiveMax = (maxTokens != null && maxTokens > 0)
         ? maxTokens
         : (settings.maxTokens > 0 ? settings.maxTokens : null);
     final level = settings.thinkingLevel;
     final effectiveThinking = level.isExplicit ? level.enabled : thinking;
-    final request = LlmRequest(
-      provider: const ProviderConfig(
-        id: '',
-        name: '',
-        protocol: LlmProtocol.openai,
-        baseUrl: '',
-      ),
-      model: '',
-      messages: [LlmMessage(LlmRole.user, userMsg)],
-      system: system,
-      temperature: effectiveThinking ? null : settings.temperature,
-      maxTokens: effectiveMax,
-      thinking: thinking,
-      thinkingBudget: thinking ? 4096 : null,
-      thinkingLevel: level,
-      // 小说创作默认放宽 Gemini 安全阈值，避免打斗/悬疑桥段中途 SAFETY 截断。
-      sampling: const LlmSamplingParams(geminiSafetyOff: true),
-    );
-
     final rawDelta = StringBuffer();
     final rawReason = StringBuffer();
+    var timedOut = false;
     try {
-      await for (final chunk in llm.streamRoute(
-        route,
-        (provider, model) => LlmRequest(
-          provider: provider,
-          model: model,
-          messages: request.messages,
-          system: request.system,
-          temperature: request.temperature,
-          maxTokens: request.maxTokens,
-          thinking: request.thinking,
-          thinkingBudget: request.thinkingBudget,
-          thinkingLevel: request.thinkingLevel,
-          sampling: request.sampling,
+      final stream = watchStreamIdleTimeout(
+        llm.streamRoute(
+          route,
+          (provider, model) => LlmRequest(
+            provider: provider,
+            model: model,
+            messages: [LlmMessage(LlmRole.user, userMsg)],
+            system: system,
+            temperature: effectiveThinking ? null : settings.temperature,
+            maxTokens: effectiveMax,
+            thinking: thinking,
+            thinkingBudget: thinking ? 4096 : null,
+            thinkingLevel: level,
+            // 小说创作默认放宽 Gemini 安全阈值，避免打斗/悬疑桥段中途 SAFETY 截断。
+            sampling: const LlmSamplingParams(geminiSafetyOff: true),
+            stream: !settings.aiNonStreaming,
+          ),
+          cancelToken: cancel,
         ),
-      )) {
-        if (cancel.isCancelled) break;
+        timeout: idleTimeout,
+        cancelToken: cancel,
+        onTimeout: () => timedOut = true,
+      );
+      await for (final chunk in stream) {
+        if (cancel.isCancelled && !timedOut) break;
         if (chunk.error != null) {
           base = base.copyWith(
             error: chunk.error,
             usage: base.usage.merge(chunk),
             streaming: false,
+            timedOut: timedOut,
           );
           break;
         }
@@ -404,23 +530,54 @@ class AiController extends ChangeNotifier {
           streaming: !chunk.done,
         );
         _current = base;
+        _maybeSaveCheckpoint(base, force: false, interrupted: true);
         notifyListeners();
       }
     } on Object catch (error) {
       base = base.copyWith(error: '$error', streaming: false);
     }
-    if (cancel.isCancelled) {
+    if (cancel.isCancelled && !timedOut) {
       base = base.copyWith(streaming: false, cancelled: true);
     } else if (base.streaming) {
-      base = base.copyWith(streaming: false);
+      base = base.copyWith(streaming: false, timedOut: timedOut);
     }
     _current = base;
-    if (!base.isEmpty) history.add(base);
+    final interrupted =
+        base.cancelled || base.timedOut || base.error.isNotEmpty;
+    _maybeSaveCheckpoint(
+      base,
+      force: true,
+      interrupted: interrupted,
+      reason: base.error,
+    );
     notifyListeners();
+
+    // 自动抗截断：被长度上限截断或未收结束标记断流时，无缝续接最多 maxAutoContinueRounds 轮。
+    if (!interrupted &&
+        settings.aiAutoContinue &&
+        !base.isEmpty &&
+        maxAutoContinueRounds > 0 &&
+        (base.isTruncated || base.usage.finishReason.trim().isEmpty)) {
+      await _continueInternal(
+        pack,
+        nextAutoRound: 1,
+        autoChain: true,
+      );
+      return;
+    }
+
+    if (!base.isEmpty) history.add(base);
   }
 
   /// 被截断或断流后「继续补完」：保留已生成的正文作为前缀，从断点处流式续接。
-  Future<void> continueGenerating(ContextPack pack) async {
+  Future<void> continueGenerating(ContextPack pack) =>
+      _continueInternal(pack, nextAutoRound: 0, autoChain: false);
+
+  Future<void> _continueInternal(
+    ContextPack pack, {
+    required int nextAutoRound,
+    required bool autoChain,
+  }) async {
     final current = _current;
     if (current == null || current.streaming) return;
     final route = routeFor(current.kind);
@@ -431,11 +588,19 @@ class AiController extends ChangeNotifier {
     _cancel = cancel;
 
     final prefix = current.text;
+    final prevUsage = current.usage;
     var base = current.copyWith(
       streaming: true,
       cancelled: false,
+      timedOut: false,
       error: '',
-      usage: const LlmChunk(),
+      usage: LlmChunk(
+        promptTokens: prevUsage.promptTokens,
+        completionTokens: prevUsage.completionTokens,
+        cachedTokens: prevUsage.cachedTokens,
+      ),
+      autoContinueRound: nextAutoRound,
+      maxAutoContinueRounds: autoChain ? maxAutoContinueRounds : 0,
     );
     _current = base;
     notifyListeners();
@@ -452,38 +617,48 @@ class AiController extends ChangeNotifier {
     final rawReason = StringBuffer(current.reasoning);
     final level = settings.thinkingLevel;
     final effectiveThinking = level.isExplicit ? level.enabled : _lastThinking;
+    var timedOut = false;
 
     try {
-      await for (final chunk in llm.streamRoute(
-        route,
-        (provider, model) => LlmRequest(
-          provider: provider,
-          model: model,
-          system: system,
-          messages: [
-            LlmMessage(LlmRole.user, userMsg),
-            LlmMessage(LlmRole.assistant, prefix),
-            const LlmMessage(
-              LlmRole.user,
-              '上一条输出被截断了，请从最后一个字之后无缝继续写完剩余部分，不要重复前面已经写出的内容。',
-            ),
-          ],
-          temperature: effectiveThinking ? null : settings.temperature,
-          maxTokens: (_lastMaxTokens != null && _lastMaxTokens! > 0)
-              ? _lastMaxTokens
-              : (settings.maxTokens > 0 ? settings.maxTokens : null),
-          thinking: _lastThinking,
-          thinkingBudget: _lastThinking ? 4096 : null,
-          thinkingLevel: level,
-          sampling: const LlmSamplingParams(geminiSafetyOff: true),
+      final stream = watchStreamIdleTimeout(
+        llm.streamRoute(
+          route,
+          (provider, model) => LlmRequest(
+            provider: provider,
+            model: model,
+            system: system,
+            messages: [
+              LlmMessage(LlmRole.user, userMsg),
+              LlmMessage(LlmRole.assistant, prefix),
+              const LlmMessage(
+                LlmRole.user,
+                '上一条输出被截断了，请从最后一个字之后无缝继续写完剩余部分，不要重复前面已经写出的内容。',
+              ),
+            ],
+            temperature: effectiveThinking ? null : settings.temperature,
+            maxTokens: (_lastMaxTokens != null && _lastMaxTokens! > 0)
+                ? _lastMaxTokens
+                : (settings.maxTokens > 0 ? settings.maxTokens : null),
+            thinking: _lastThinking,
+            thinkingBudget: _lastThinking ? 4096 : null,
+            thinkingLevel: level,
+            sampling: const LlmSamplingParams(geminiSafetyOff: true),
+            stream: !settings.aiNonStreaming,
+          ),
+          cancelToken: cancel,
         ),
-      )) {
-        if (cancel.isCancelled) break;
+        timeout: idleTimeout,
+        cancelToken: cancel,
+        onTimeout: () => timedOut = true,
+      );
+      await for (final chunk in stream) {
+        if (cancel.isCancelled && !timedOut) break;
         if (chunk.error != null) {
           base = base.copyWith(
             error: chunk.error,
             usage: base.usage.merge(chunk),
             streaming: false,
+            timedOut: timedOut,
           );
           break;
         }
@@ -500,18 +675,43 @@ class AiController extends ChangeNotifier {
           streaming: !chunk.done,
         );
         _current = base;
+        _maybeSaveCheckpoint(base, force: false, interrupted: true);
         notifyListeners();
       }
     } on Object catch (error) {
       base = base.copyWith(error: '$error', streaming: false);
     }
-    if (cancel.isCancelled) {
+    if (cancel.isCancelled && !timedOut) {
       base = base.copyWith(streaming: false, cancelled: true);
     } else if (base.streaming) {
-      base = base.copyWith(streaming: false);
+      base = base.copyWith(streaming: false, timedOut: timedOut);
     }
     _current = base;
+    final interrupted =
+        base.cancelled || base.timedOut || base.error.isNotEmpty;
+    _maybeSaveCheckpoint(
+      base,
+      force: true,
+      interrupted: interrupted,
+      reason: base.error,
+    );
     notifyListeners();
+
+    if (autoChain &&
+        !interrupted &&
+        appendDelta.isNotEmpty &&
+        nextAutoRound < maxAutoContinueRounds &&
+        (base.isTruncated || base.usage.finishReason.trim().isEmpty)) {
+      await _continueInternal(
+        pack,
+        nextAutoRound: nextAutoRound + 1,
+        autoChain: true,
+      );
+      return;
+    }
+    if (autoChain && !base.isEmpty) {
+      history.add(base);
+    }
   }
 
   static String _joinThinking(String a, String b) {
@@ -534,6 +734,9 @@ class AiController extends ChangeNotifier {
   void discard() {
     _cancel?.cancel();
     _current = null;
+    if (_checkpointScope.isNotEmpty) {
+      unawaited(settings.drafts.removeCheckpoint(_checkpointScope));
+    }
     notifyListeners();
   }
 
@@ -565,11 +768,18 @@ class AiController extends ChangeNotifier {
     if (current == null) return;
     history.add(current);
     _current = null;
+    if (_checkpointScope.isNotEmpty) {
+      unawaited(settings.drafts.removeCheckpoint(_checkpointScope));
+    }
     notifyListeners();
   }
 
   @override
   void dispose() {
+    final current = _current;
+    if (current != null && current.streaming) {
+      _maybeSaveCheckpoint(current, force: true, interrupted: true);
+    }
     _cancel?.cancel();
     super.dispose();
   }

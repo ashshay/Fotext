@@ -58,6 +58,8 @@ class PackOptions {
     this.budgetTokens = 6000,
     this.loreScanWindow = 2000,
     this.anchorChars = 800,
+    this.tailAnchorParagraphs,
+    this.anchorInUserMessage = false,
     this.maxSummaries = 30,
     this.excludedLoreIds = const {},
     this.systemPromptOverride = '',
@@ -90,8 +92,14 @@ class PackOptions {
   /// 关键词扫描窗口：光标前最多扫多少字。
   final int loreScanWindow;
 
-  /// 衔接锚点带上一章末尾多少字。
+  /// 衔接锚点带上一章末尾多少字（当 [tailAnchorParagraphs] 为 null 时生效）。
   final int anchorChars;
+
+  /// 当非空且 > 0 时，改为按上一章末尾自然段数提取衔接锚点（1–20）。
+  final int? tailAnchorParagraphs;
+
+  /// 为 true 时把衔接锚点移入当轮 `userMessage` 而不写入 `system`，避免破坏稳定前缀缓存。
+  final bool anchorInUserMessage;
 
   /// 最多带多少章前情摘要。
   final int maxSummaries;
@@ -113,6 +121,8 @@ class PackOptions {
     int? budgetTokens,
     int? loreScanWindow,
     int? anchorChars,
+    int? tailAnchorParagraphs,
+    bool? anchorInUserMessage,
     int? maxSummaries,
     Set<String>? excludedLoreIds,
     String? systemPromptOverride,
@@ -127,6 +137,8 @@ class PackOptions {
     budgetTokens: budgetTokens ?? this.budgetTokens,
     loreScanWindow: loreScanWindow ?? this.loreScanWindow,
     anchorChars: anchorChars ?? this.anchorChars,
+    tailAnchorParagraphs: tailAnchorParagraphs ?? this.tailAnchorParagraphs,
+    anchorInUserMessage: anchorInUserMessage ?? this.anchorInUserMessage,
     maxSummaries: maxSummaries ?? this.maxSummaries,
     excludedLoreIds: excludedLoreIds ?? this.excludedLoreIds,
     systemPromptOverride: systemPromptOverride ?? this.systemPromptOverride,
@@ -422,7 +434,14 @@ ContextPack packContext(PackRequest request) {
   var anchorText = '';
   _Block? anchorBlock;
   if (options.includeAnchor && before.isNotEmpty) {
-    anchorText = _tailChars(before.last.content, options.anchorChars).trim();
+    final paraCount = options.tailAnchorParagraphs;
+    if (paraCount != null) {
+      anchorText = paraCount <= 0
+          ? ''
+          : _tailParagraphs(before.last.content, paraCount).trim();
+    } else {
+      anchorText = _tailChars(before.last.content, options.anchorChars).trim();
+    }
     if (anchorText.isNotEmpty) {
       anchorBlock = _Block('上一章末尾（衔接锚点）', anchorText, ContextBlockKind.anchor);
     }
@@ -467,7 +486,11 @@ ContextPack packContext(PackRequest request) {
       : selection.isEmpty
       ? '请顺着【写作焦点】续写 300-600 字，不要复述前文。'
       : '请处理【用户选中的段落】';
-  final userMessage = _assembleUserMessage(cards, instruction);
+  String buildUserMessage() => _assembleUserMessage(
+    cards,
+    instruction,
+    tailAnchor: options.anchorInUserMessage ? anchorBlock?.content : null,
+  );
   final tail = <_Block>[
     for (var i = 0; i < cards.length; i++)
       _Block('技能卡 ${i + 1}', cards[i], ContextBlockKind.instruction),
@@ -479,11 +502,15 @@ ContextPack packContext(PackRequest request) {
     ...alwaysOnLore,
     ...normalLore,
     for (final entry in summaryPairs.reversed) entry.block,
-    ?anchorBlock,
+    if (!options.anchorInUserMessage) ?anchorBlock,
     ...focusBlocks,
   ];
 
-  List<_Block> allBlocks() => <_Block>[...systemBlocks(), ...tail];
+  List<_Block> allBlocks() => <_Block>[
+    ...systemBlocks(),
+    if (options.anchorInUserMessage) ?anchorBlock,
+    ...tail,
+  ];
 
   // ── 预算裁剪：最便宜的先砍 ─────────────────────────────────────
   // 顺序固定为「第 3 层最远的摘要 → 第 4 层锚点 → 第 2 层非 alwaysOn 设定卡」，
@@ -494,8 +521,8 @@ ContextPack packContext(PackRequest request) {
     systemBlocks(),
     systemPromptOverride: options.systemPromptOverride,
   );
-  final userTokens = estimateTokens(userMessage);
-  var total = estimateTokens(system) + userTokens;
+  var userMessage = buildUserMessage();
+  var total = estimateTokens(system) + estimateTokens(userMessage);
   while (total > options.budgetTokens) {
     if (summaryPairs.isNotEmpty) {
       summaryPairs.removeLast(); // 列表是「近 → 远」，末尾即最远的一条
@@ -512,7 +539,8 @@ ContextPack packContext(PackRequest request) {
       systemBlocks(),
       systemPromptOverride: options.systemPromptOverride,
     );
-    total = estimateTokens(system) + userTokens;
+    userMessage = buildUserMessage();
+    total = estimateTokens(system) + estimateTokens(userMessage);
   }
 
   final blocks = <ContextBlock>[
@@ -702,9 +730,20 @@ String _assembleSystem(
   return buffer.toString();
 }
 
-/// 拼 user 消息：技能卡逐条编号，末尾接指令。
-String _assembleUserMessage(List<String> cards, String instruction) {
+/// 拼 user 消息：可选当轮尾部衔接参考 + 技能卡逐条编号 + 末尾指令。
+String _assembleUserMessage(
+  List<String> cards,
+  String instruction, {
+  String? tailAnchor,
+}) {
   final buffer = StringBuffer();
+  final anchor = tailAnchor?.trim() ?? '';
+  if (anchor.isNotEmpty) {
+    buffer
+      ..writeln('【上一章末尾衔接参考（仅作当轮前情参考，不要求紧接续写）】')
+      ..writeln(anchor)
+      ..writeln();
+  }
   if (cards.isNotEmpty) {
     buffer.writeln('【技能卡】');
     for (var i = 0; i < cards.length; i++) {
@@ -714,6 +753,19 @@ String _assembleUserMessage(List<String> cards, String instruction) {
   }
   buffer.write(instruction);
   return buffer.toString();
+}
+
+/// 取末尾最多 [count] 个非空自然段，保留段落间空行。
+String _tailParagraphs(String text, int count) {
+  if (count <= 0 || text.trim().isEmpty) return '';
+  final paragraphs = <String>[];
+  for (final raw in text.split(RegExp(r'[\r\n]+'))) {
+    final trimmed = raw.trim();
+    if (trimmed.isNotEmpty) paragraphs.add(trimmed);
+  }
+  if (paragraphs.isEmpty) return '';
+  final start = math.max(0, paragraphs.length - count);
+  return paragraphs.sublist(start).join('\n\n');
 }
 
 /// 稳定排序：按 `sortIndex` 升序，同序号保持入参顺序。

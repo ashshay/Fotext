@@ -12,6 +12,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/llm/llm_client.dart';
 import '../../core/llm/provider_models.dart';
+import '../../core/st/regex_pipeline.dart';
 import '../../core/st/slash_commands.dart';
 import '../../core/st/st_codecs.dart';
 import '../../data/book_repo.dart';
@@ -24,10 +25,13 @@ import '../nav.dart';
 import '../tavern_controller.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/context_pill.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
 import '../widgets/model_switch_pill.dart';
 import '../widgets/tavern_avatar.dart';
 import '../widgets/tavern_message_body.dart';
+import '../widgets/thinking_level_selector.dart';
 import 'system_prompt_page.dart';
 import 'tavern_assets_pages.dart';
 
@@ -54,6 +58,8 @@ class TavernChatPage extends StatefulWidget {
 class _TavernChatPageState extends State<TavernChatPage> {
   late final TavernChatController _ctrl;
   final TextEditingController _input = TextEditingController();
+  late final TextDraftBinding _inputDraft;
+  late String _activeDraftChatId = widget.chatId;
   final ScrollController _scroll = ScrollController();
   bool _showSidePanel = false;
   _CopilotTab _copilotTab = _CopilotTab.inspect;
@@ -62,6 +68,12 @@ class _TavernChatPageState extends State<TavernChatPage> {
   @override
   void initState() {
     super.initState();
+    _inputDraft = TextDraftBinding(
+      store: draftStoreOf(context),
+      key: 'tavern_chat:${widget.chatId}',
+      controller: _input,
+      baseline: '',
+    );
     _ctrl = TavernChatController(
       repo: context.read<TavernRepo>(),
       llm: context.read<LlmClient>(),
@@ -72,6 +84,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
 
   @override
   void dispose() {
+    _inputDraft.dispose();
     _ctrl
       ..removeListener(_onTick)
       ..dispose();
@@ -82,6 +95,13 @@ class _TavernChatPageState extends State<TavernChatPage> {
 
   void _onTick() {
     if (!mounted) return;
+    final loadedChatId = _ctrl.chat?.id;
+    if (loadedChatId != null &&
+        loadedChatId.isNotEmpty &&
+        loadedChatId != _activeDraftChatId) {
+      _activeDraftChatId = loadedChatId;
+      _inputDraft.rebind('tavern_chat:$loadedChatId', baseline: '');
+    }
     final toast = _ctrl.consumeToast();
     if (toast.isNotEmpty) {
       showFrostedToast(context, toast);
@@ -110,6 +130,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
     if (text.isEmpty || _ctrl.busy) return;
     if (overrideText == null) {
       _input.clear();
+      _inputDraft.resetBaseline('');
       setState(() {});
     }
     final filled = await _ctrl.sendUserMessage(text);
@@ -204,6 +225,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
           title: '插入旁白 / 场景事件',
           hint: '例如：窗外突然响起雷声，灯光闪了一下。',
           multiline: true,
+          draftKey: 'tavern_sys:${_ctrl.chat?.id ?? widget.chatId}',
         );
         if (text != null && text.isNotEmpty) {
           await _ctrl.sendUserMessage('/sys $text');
@@ -276,56 +298,62 @@ class _TavernChatPageState extends State<TavernChatPage> {
       ],
     );
     if (bookId == null || !mounted) return;
-    final workspace = await bookRepo.workspace(bookId);
-    if (workspace == null || workspace.volumes.isEmpty || !mounted) return;
-    final mode = await showFrostedChoices<String>(
-      context,
-      title: '导出方式（共 ${visible.length} 楼）',
-      choices: const [
-        FrostedChoice(
-          value: 'raw',
-          label: '直接整理为章节草稿',
-          subtitle: '保留原对话正文，速度最快',
-        ),
-        FrostedChoice(
-          value: 'rewrite',
-          label: 'AI 按作品文风改写落章',
-          subtitle: '参照目标作品的文风基调与叙事视角润色成小说章节',
-        ),
-      ],
+    var workspace = await bookRepo.workspace(bookId);
+    if (workspace == null || !mounted) return;
+    if (workspace.volumes.isEmpty) {
+      await bookRepo.createVolume(bookId, title: '第一卷');
+      workspace = await bookRepo.workspace(bookId);
+      if (workspace == null || workspace.volumes.isEmpty || !mounted) return;
+    }
+    final targetBook = workspace.book;
+    final mode = await showFormSheet<String>(
+      context: context,
+      builder: (_) => _TavernExportNovelSheet(
+        bookTitle: targetBook.title,
+        messageCount: visible.length,
+      ),
     );
     if (mode == null || !mounted) return;
 
     var content = TavernRepo.formatMessagesAsNovelDraft(visible);
     if (mode == 'rewrite') {
       final settings = context.read<FotextSettings>();
-      final route = settings.modelRoute.text.isNotEmpty
-          ? settings.modelRoute.text
-          : settings.modelRoute.effectiveTavern;
+      final route = settings.modelRoute.effectiveFor(ModelRouteSlot.polish);
       if (route.isEmpty) {
-        showFrostedToast(context, '请先配置正文模型后再使用 AI 改写');
+        showFrostedToast(context, '请先配置润色改写或正文模型后再使用 AI 改写');
         return;
       }
-      showFrostedToast(context, '正在按《${workspace.book.title}》文风改写章节…');
+      showFrostedToast(context, '正在按《${targetBook.title}》文风改写章节…');
       final llm = context.read<LlmClient>();
       final buf = StringBuffer();
       try {
-        await for (final chunk in llm.streamRoute(
-          route,
-          (provider, model) => LlmRequest(
-            provider: provider,
-            model: model,
-            system:
-                '请将下面的角色扮演对话记录改写为一部长篇中文小说《${workspace.book.title}》的正式章节正文。\n'
-                '${workspace.book.styleNote.isNotEmpty ? '文风基调：${workspace.book.styleNote}\n' : ''}'
-                '${workspace.book.povNote.isNotEmpty ? '叙事视角：${workspace.book.povNote}\n' : ''}'
-                '要求：忠实保留剧情与人物互动，去掉系统状态栏/OOC 痕迹，不要写章节标题，段落间空一行。',
-            messages: [LlmMessage(LlmRole.user, content)],
-            maxTokens: 6000,
-            temperature: 0.75,
-            thinkingLevel: settings.thinkingLevel,
+        final cancel = LlmCancelToken();
+        var timedOut = false;
+        final stream = watchStreamIdleTimeout(
+          llm.streamRoute(
+            route,
+            (provider, model) => LlmRequest(
+              provider: provider,
+              model: model,
+              system:
+                  '请将下面的角色扮演对话记录改写为一部长篇中文小说《${targetBook.title}》的正式章节正文。\n'
+                  '${targetBook.styleNote.isNotEmpty ? '文风基调：${targetBook.styleNote}\n' : ''}'
+                  '${targetBook.povNote.isNotEmpty ? '叙事视角：${targetBook.povNote}\n' : ''}'
+                  '要求：忠实保留剧情与人物互动，去掉系统状态栏/OOC 痕迹，不要写章节标题，段落间空一行。',
+              messages: [LlmMessage(LlmRole.user, content)],
+              maxTokens: 6000,
+              temperature: 0.75,
+              thinkingLevel: settings.thinkingLevel,
+              stream: !settings.aiNonStreaming,
+            ),
+            cancelToken: cancel,
           ),
-        )) {
+          timeout: defaultLlmIdleTimeout,
+          cancelToken: cancel,
+          onTimeout: () => timedOut = true,
+        );
+        await for (final chunk in stream) {
+          if (cancel.isCancelled && !timedOut) break;
           if (chunk.error != null) {
             if (mounted) {
               showFrostedToast(
@@ -344,7 +372,11 @@ class _TavernChatPageState extends State<TavernChatPage> {
         }
         return;
       }
-      if (buf.toString().trim().isNotEmpty) content = buf.toString().trim();
+      final rewritten = RegexPipeline.extractThinkingTags(
+        buf.toString(),
+        streaming: false,
+      ).body.trim();
+      if (rewritten.isNotEmpty) content = rewritten;
     }
 
     if (!mounted) return;
@@ -429,6 +461,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
           initial: msg.activeText,
           multiline: true,
           confirmText: '保存',
+          draftKey: 'tavern_msg_edit:${msg.id}',
         );
         if (edited != null) await _ctrl.editMessage(msg, edited);
       case 'regen':
@@ -441,6 +474,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
           title: '新建分支名称',
           initial: '${_ctrl.chat?.title ?? ''} · 分支#${index + 1}',
           confirmText: '分叉',
+          draftKey: 'tavern_fork:${msg.id}',
         );
         if (title != null) await _ctrl.forkFrom(msg, title: title);
       case 'hide':
@@ -473,6 +507,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
       initialText: chat.systemPromptOverride,
       hint: '留空沿用预设/角色卡；可直接贴入 Chatbox 系统提示词，或用 {{original}} 追加在原提示词之后。',
       mode: SystemPromptMode.tavern,
+      draftKey: 'quick_sys:chat:${chat.id}',
       quickMacros: const [
         '{{original}}',
         '{{char}}',
@@ -625,6 +660,41 @@ class _TavernChatPageState extends State<TavernChatPage> {
                   },
                 ),
         ),
+        if (_ctrl.pendingCheckpoint case final ckpt?)
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              context.pageHorizontalPadding,
+              2,
+              context.pageHorizontalPadding,
+              4,
+            ),
+            child: FrostedCard(
+              fill: context.accent.withValues(alpha: 0.1),
+              padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '发现上次未完成的回复草稿（${countWords(ckpt.text)} 字）',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTextStyle.caption1
+                          .of(context)
+                          .copyWith(color: context.accent),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => unawaited(_ctrl.restoreCheckpoint()),
+                    child: const Text('恢复'),
+                  ),
+                  TextButton(
+                    onPressed: () => unawaited(_ctrl.discardCheckpoint()),
+                    child: const Text('丢弃'),
+                  ),
+                ],
+              ),
+            ),
+          ),
         _QuickRepliesBar(
           items: settings.tavernShowQuickReplies
               ? _ctrl.quickReplies
@@ -650,6 +720,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
               context,
               title: '新建快捷回复按钮',
               hint: '按钮名，例如：查看状态栏',
+              draftKey: 'tavern_qr:new_label',
             );
             if (label == null || label.isEmpty || !context.mounted) return;
             final msg = await showFrostedInputDialog(
@@ -657,6 +728,7 @@ class _TavernChatPageState extends State<TavernChatPage> {
               title: '快捷回复内容（支持斜杠指令）',
               hint: '点击按钮发送的文字',
               multiline: true,
+              draftKey: 'tavern_qr:new_msg',
             );
             if (msg == null || msg.isEmpty || !context.mounted) return;
             await repo.saveQuickReply(
@@ -1080,7 +1152,11 @@ class _QuickRepliesBar extends StatelessWidget {
         children: [
           const Padding(
             padding: EdgeInsets.only(right: 6, top: 4, bottom: 4),
-            child: Center(child: ModelSwitchPill(forTavern: true)),
+            child: Center(child: ModelSwitchPill(slot: ModelRouteSlot.tavern)),
+          ),
+          const Padding(
+            padding: EdgeInsets.only(right: 6, top: 4, bottom: 4),
+            child: Center(child: ThinkingLevelPill()),
           ),
           for (final qr in items)
             Padding(
@@ -1335,89 +1411,104 @@ class _TavernComposerSheetState extends State<_TavernComposerSheet> {
 
     return Padding(
       padding: EdgeInsets.fromLTRB(16, 12, 16, 12 + bottom),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              TavernAvatar(
-                name: widget.persona.name,
-                imagePath: widget.persona.avatarPath,
-                size: 26,
-                radius: AppCorner.sm,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '以「${widget.persona.name}」回复',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTextStyle.subheadline.of(context, emphasized: true),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                TavernAvatar(
+                  name: widget.persona.name,
+                  imagePath: widget.persona.avatarPath,
+                  size: 26,
+                  radius: AppCorner.sm,
                 ),
-              ),
-              if (text.isNotEmpty)
-                TextButton(
-                  onPressed: () => widget.controller.clear(),
-                  child: const Text('清空'),
-                ),
-              const SizedBox(width: 4),
-              FilledButton(
-                onPressed: canSend
-                    ? () => Navigator.of(context).pop(true)
-                    : null,
-                child: const Text('发送'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: widget.controller,
-            autofocus: true,
-            minLines: 4,
-            maxLines: 9,
-            style: ParagraphStyleScope.of(context).bodyStyle(context),
-            decoration: const InputDecoration(
-              hintText: '写下你的台词、动作描写，或 /sys /roll /note 指令…',
-            ),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: SizedBox(
-                  height: 32,
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    children: [
-                      _toolChip(context, '「」', () => _wrapOrInsert('「', '」')),
-                      _toolChip(context, '*动作*', () => _wrapOrInsert('*', '*')),
-                      _toolChip(context, '（）', () => _wrapOrInsert('（', '）')),
-                      _toolChip(
-                        context,
-                        '/sys',
-                        () => _wrapOrInsert('/sys ', ''),
-                      ),
-                      _toolChip(
-                        context,
-                        _impersonating ? '代写中…' : '帮我写',
-                        _impersonating ? null : _runImpersonate,
-                        accent: true,
-                      ),
-                    ],
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '以「${widget.persona.name}」回复',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTextStyle.subheadline.of(
+                      context,
+                      emphasized: true,
+                    ),
                   ),
                 ),
+                if (text.isNotEmpty)
+                  TextButton(
+                    onPressed: () => widget.controller.clear(),
+                    child: const Text('清空'),
+                  ),
+                const SizedBox(width: 4),
+                FilledButton(
+                  onPressed: canSend
+                      ? () => Navigator.of(context).pop(true)
+                      : null,
+                  child: const Text('发送'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            AiQuickConfigBar(
+              slot: ModelRouteSlot.tavern,
+              inlineThinking: false,
+              enabled: !_impersonating,
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: widget.controller,
+              autofocus: true,
+              minLines: 4,
+              maxLines: 9,
+              style: ParagraphStyleScope.of(context).bodyStyle(context),
+              decoration: const InputDecoration(
+                hintText: '写下你的台词、动作描写，或 /sys /roll /note 指令…',
               ),
-              const SizedBox(width: 8),
-              Text(
-                '$words 字',
-                style: AppTextStyle.caption2
-                    .of(context)
-                    .copyWith(color: context.inkTertiary),
-              ),
-            ],
-          ),
-        ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 32,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        _toolChip(context, '「」', () => _wrapOrInsert('「', '」')),
+                        _toolChip(
+                          context,
+                          '*动作*',
+                          () => _wrapOrInsert('*', '*'),
+                        ),
+                        _toolChip(context, '（）', () => _wrapOrInsert('（', '）')),
+                        _toolChip(
+                          context,
+                          '/sys',
+                          () => _wrapOrInsert('/sys ', ''),
+                        ),
+                        _toolChip(
+                          context,
+                          _impersonating ? '代写中…' : '帮我写',
+                          _impersonating ? null : _runImpersonate,
+                          accent: true,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '$words 字',
+                  style: AppTextStyle.caption2
+                      .of(context)
+                      .copyWith(color: context.inkTertiary),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1601,6 +1692,14 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
         icon: FotextGlyphs.ai,
       );
     }
+    final usage = widget.ctrl.lastUsage;
+    final usageText = usage.hasUsage
+        ? formatTokenUsage(
+            promptTokens: usage.promptTokens,
+            completionTokens: usage.completionTokens,
+            cachedTokens: usage.cachedTokens,
+          )
+        : '';
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
       children: [
@@ -1609,7 +1708,8 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
           child: Text(
             '估算 ${prompt.estimatedTokens} / ${prompt.budgetTokens} tok · '
             '命中世界书 ${prompt.worldInfo.activated.length} 条'
-            '${prompt.truncatedMessages > 0 ? ' · 已裁剪最旧 ${prompt.truncatedMessages} 楼' : ''}',
+            '${prompt.truncatedMessages > 0 ? ' · 已裁剪最旧 ${prompt.truncatedMessages} 楼' : ''}'
+            '${usageText.isNotEmpty ? '\n实测：$usageText' : ''}',
             style: AppTextStyle.caption1
                 .of(context)
                 .copyWith(color: context.inkSecondary),
@@ -1736,6 +1836,7 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
               hint: '留空则沿用预设/角色卡；支持 {{original}} 在原系统提示后追加',
               multiline: true,
               confirmText: '保存',
+              draftKey: 'quick_sys:chat:${chat.id}',
             );
             if (text == null) return;
             await widget.ctrl.updateChatSystemPrompt(text);
@@ -1811,6 +1912,7 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
               initial: note.content,
               hint: '导演指令、场景氛围或剧情提醒（会按深度持续注入）',
               multiline: true,
+              draftKey: 'tavern_an:${chat.id}',
             );
             if (text == null) return;
             await widget.ctrl.updateAuthorsNote(note.copyWith(content: text));
@@ -1829,12 +1931,13 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
                     ),
               ),
               const SizedBox(height: 8),
-              Row(
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   FrostedTag(label: '深度 @D${note.depth}'),
-                  const SizedBox(width: 6),
                   FrostedTag(label: '角色 ${note.role.name}'),
-                  const Spacer(),
                   FrostedTapSurface(
                     pill: true,
                     fill: context.cardFill,
@@ -1843,6 +1946,7 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
                         context,
                         title: '作者注释注入深度',
                         initial: '${note.depth}',
+                        draftKey: 'tavern_an_depth:${chat.id}',
                       );
                       final parsed = int.tryParse(d ?? '');
                       if (parsed != null) {
@@ -1876,6 +1980,7 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
               title: '编辑前情摘要',
               initial: chat.summary,
               multiline: true,
+              draftKey: 'tavern_summary:${chat.id}',
             );
             if (text != null) await widget.ctrl.updateSummaryManual(text);
           },
@@ -1891,6 +1996,12 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
                       : context.ink,
                 ),
           ),
+        ),
+        const SizedBox(height: 8),
+        AiQuickConfigBar(
+          slot: ModelRouteSlot.tavernSummary,
+          inlineThinking: false,
+          enabled: !widget.ctrl.busy,
         ),
         const SizedBox(height: 8),
         FilledButton(
@@ -1927,6 +2038,10 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
       children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(4, 2, 4, 8),
+          child: AiQuickConfigBar(slot: ModelRouteSlot.tavern),
+        ),
         FrostedListRow(
           title: const Text('用户人设'),
           subtitle: Text(widget.ctrl.persona.name),
@@ -2044,6 +2159,120 @@ class _TavernCopilotPaneState extends State<_TavernCopilotPane> {
           onPressed: () => pushPage(context, const TavernPresetsPage()),
         ),
       ],
+    );
+  }
+}
+
+/// 酒馆对话转小说章节的方式选择窗：在发起 AI 改写前支持直接切换模型与思考强度。
+class _TavernExportNovelSheet extends StatelessWidget {
+  const _TavernExportNovelSheet({
+    required this.bookTitle,
+    required this.messageCount,
+  });
+
+  final String bookTitle;
+  final int messageCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final bottom = MediaQuery.paddingOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 12, 16, 14 + bottom),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                GlyphIcon(FotextGlyphs.quill, size: 18, color: context.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '导出方式（共 $messageCount 楼）',
+                        style: AppTextStyle.headline.of(
+                          context,
+                          emphasized: true,
+                        ),
+                      ),
+                      Text(
+                        '目标作品：《$bookTitle》',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTextStyle.caption2
+                            .of(context)
+                            .copyWith(color: context.inkTertiary),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const GlyphIcon(Glyphs.close, size: 19),
+                  onPressed: () => Navigator.of(context).pop(),
+                  tooltip: '关闭',
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            FrostedCard(
+              onPressed: () => Navigator.of(context).pop('raw'),
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '直接整理为章节草稿',
+                    style: AppTextStyle.subheadline.of(
+                      context,
+                      emphasized: true,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '保留原对话正文，速度最快，不调用 AI',
+                    style: AppTextStyle.caption1
+                        .of(context)
+                        .copyWith(color: context.inkSecondary),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            FrostedCard(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              fill: context.accent.withValues(alpha: 0.08),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'AI 按作品文风改写落章',
+                    style: AppTextStyle.subheadline
+                        .of(context, emphasized: true)
+                        .copyWith(color: context.accent),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '参照目标作品的文风基调与叙事视角润色成小说章节',
+                    style: AppTextStyle.caption1
+                        .of(context)
+                        .copyWith(color: context.inkSecondary),
+                  ),
+                  const SizedBox(height: 8),
+                  const AiQuickConfigBar(slot: ModelRouteSlot.polish),
+                  const SizedBox(height: 10),
+                  FilledButton(
+                    onPressed: () => Navigator.of(context).pop('rewrite'),
+                    child: const Text('开始 AI 改写并落章'),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -52,6 +52,14 @@ abstract class FotextStore {
   Future<void> addWritingChars(String day, int delta);
   Future<List<WritingDay>> writingDays({int days = 180});
 
+  // ------------------------------------------------------------- 跟书 AI 对话
+
+  Future<List<BookChatMessage>> bookChatMessages(String bookId);
+  Future<void> saveBookChatMessage(BookChatMessage message);
+  Future<void> deleteBookChatMessage(String id);
+  Future<void> deleteBookChatMessagesFromSeq(String bookId, int fromSeq);
+  Future<void> clearBookChat(String bookId);
+
   // ------------------------------------------------------------- SillyTavern
 
   Future<List<StCharacter>> stCharacters();
@@ -113,6 +121,7 @@ class MemoryStore implements FotextStore {
   final Map<String, PromptCard> _prompts = {};
   final Map<String, ProviderConfig> _providers = {};
   final Map<String, int> _writing = {};
+  final Map<String, BookChatMessage> _bookChats = {};
   final Map<String, StCharacter> _stCharacters = {};
   final Map<String, StPersona> _stPersonas = {};
   final Map<String, StLorebook> _stLorebooks = {};
@@ -157,6 +166,7 @@ class MemoryStore implements FotextStore {
     }
     _lore.removeWhere((_, c) => c.bookId == id);
     _annotations.removeWhere((_, a) => a.bookId == id);
+    _bookChats.removeWhere((_, m) => m.bookId == id);
   }
 
   @override
@@ -534,4 +544,28 @@ class MemoryStore implements FotextStore {
   @override
   Future<void> deleteStQuickReply(String id) async =>
       _stQuickReplies.remove(id);
+
+  @override
+  Future<List<BookChatMessage>> bookChatMessages(String bookId) async {
+    final list = _bookChats.values.where((m) => m.bookId == bookId).toList()
+      ..sort((a, b) => a.seq.compareTo(b.seq));
+    return list;
+  }
+
+  @override
+  Future<void> saveBookChatMessage(BookChatMessage message) async =>
+      _bookChats[message.id] = message;
+
+  @override
+  Future<void> deleteBookChatMessage(String id) async => _bookChats.remove(id);
+
+  @override
+  Future<void> deleteBookChatMessagesFromSeq(String bookId, int fromSeq) async {
+    _bookChats.removeWhere((_, m) => m.bookId == bookId && m.seq >= fromSeq);
+  }
+
+  @override
+  Future<void> clearBookChat(String bookId) async {
+    _bookChats.removeWhere((_, m) => m.bookId == bookId);
+  }
 }

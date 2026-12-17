@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart';
@@ -10,7 +12,9 @@ import '../chrome.dart';
 import '../nav.dart';
 import '../studio_state.dart';
 import '../theme.dart';
+import '../widgets/book_export_sheet.dart';
 import '../widgets/common.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
 import 'book_studio_page.dart';
 
@@ -61,6 +65,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
       title: '新建作品',
       hint: '书名（例如：长夜将明）',
       confirmText: '创建',
+      draftKey: 'bookshelf:new_book',
     );
     if (title == null || title.trim().isEmpty || !mounted) return;
     final settings = context.read<FotextSettings>();
@@ -98,6 +103,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
           leading: const GlyphIcon(FrostedGlyphs.pin, size: 18),
         ),
         const FrostedChoice(
+          value: 'export',
+          label: '导出书籍',
+          subtitle: 'TXT / Markdown / 分章 ZIP / 复制全文',
+          leading: GlyphIcon(FrostedGlyphs.share, size: 18),
+        ),
+        const FrostedChoice(
           value: 'rename',
           label: '重命名',
           leading: GlyphIcon(FrostedGlyphs.edit, size: 18),
@@ -114,11 +125,17 @@ class _BookshelfPageState extends State<BookshelfPage> {
     switch (action) {
       case 'pin':
         await repo.saveBook(book.copyWith(pinned: !book.pinned));
+      case 'export':
+        final workspace = await repo.workspace(book.id);
+        if (!mounted || workspace == null) return;
+        await showBookExportSheet(context, workspace: workspace);
+        return;
       case 'rename':
         final name = await showFrostedInputDialog(
           context,
           title: '重命名',
           initial: book.title,
+          draftKey: 'book_rename:${book.id}',
         );
         if (name == null || name.trim().isEmpty) return;
         await repo.saveBook(book.copyWith(title: name.trim()));
@@ -131,7 +148,20 @@ class _BookshelfPageState extends State<BookshelfPage> {
           destructive: true,
         );
         if (ok != true) return;
+        final ws = await repo.workspace(book.id);
         await repo.deleteBook(book.id);
+        if (mounted) {
+          final drafts = draftStoreOf(context);
+          if (drafts != null) {
+            unawaited(drafts.removeContaining(book.id));
+            for (final v in ws?.volumes ?? const <Volume>[]) {
+              unawaited(drafts.removeContaining(v.id));
+            }
+            for (final c in ws?.chapters ?? const <Chapter>[]) {
+              unawaited(drafts.removeContaining(c.id));
+            }
+          }
+        }
     }
     if (mounted) await _load();
   }

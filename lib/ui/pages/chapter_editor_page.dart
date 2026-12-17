@@ -10,21 +10,29 @@ import 'package:provider/provider.dart';
 import '../../core/chapter_ai_helper.dart';
 import '../../core/context_packer.dart';
 import '../../core/llm/llm_client.dart';
+import '../../core/llm/provider_models.dart';
 import '../../core/novel_format.dart';
 import '../../data/book_repo.dart';
+import '../../data/draft_store.dart';
 import '../../data/models.dart';
 import '../../data/settings.dart';
 import '../../data/st_models.dart';
+import '../../data/store.dart';
 import '../../data/tavern_repo.dart';
 import '../ai_controller.dart';
+import '../book_chat_controller.dart';
 import '../studio_state.dart';
 import '../theme.dart';
 import '../widgets/ai_command_bar.dart';
+import '../widgets/book_export_sheet.dart';
 import '../widgets/chapter_meta_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/diff_review_card.dart';
+import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
+import '../widgets/model_switch_pill.dart';
 import '../widgets/studio_panels.dart';
+import 'book_search_page.dart';
 import 'system_prompt_page.dart';
 
 /// 写作现场：纯 AI 写作态 ⇄ 沉浸快速翻页阅读态。
@@ -39,11 +47,15 @@ class ChapterEditorPage extends StatefulWidget {
     required this.bookId,
     required this.chapterId,
     this.startInReadMode = false,
+    this.initialCursorOffset,
+    this.initialFindQuery,
   });
 
   final String bookId;
   final String chapterId;
   final bool startInReadMode;
+  final int? initialCursorOffset;
+  final String? initialFindQuery;
 
   @override
   State<ChapterEditorPage> createState() => _ChapterEditorPageState();
@@ -53,6 +65,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
   late final BookRepo _repo = context.read<BookRepo>();
   late final StudioState _studio = context.read<StudioState>();
   late final FotextSettings _settings = context.read<FotextSettings>();
+  late final TextDraftStore? _drafts = draftStoreOf(context);
   late final TextEditingController _text = TextEditingController();
   late final UndoHistoryController _undo = UndoHistoryController();
   final ScrollController _readScroll = ScrollController();
@@ -73,8 +86,22 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
   List<Annotation> _annotations = const [];
   List<ChapterSnapshot> _snapshots = const [];
   late final AiController _ai;
+  late final BookChatController _bookChat;
+  final TextEditingController _findCtrl = TextEditingController();
+  final TextEditingController _replaceCtrl = TextEditingController();
+  bool _showFindBar = false;
+  List<int> _findHits = const [];
+  int _findIndex = 0;
+  bool _appliedInitialSearch = false;
+  GenerationCheckpoint? _pendingCheckpoint;
   Timer? _saveTimer;
   Timer? _snapshotTimer;
+  Future<void>? _persistInFlight;
+  String _lastSeenText = '';
+  String _pendingContent = '';
+  int _pendingCursor = 0;
+  bool _disposed = false;
+  bool _suppressTextListener = false;
   bool _loading = true;
   bool _dirty = false;
   bool _readMode = false;
@@ -95,21 +122,40 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       settings: _settings,
       repo: _repo,
     )..addListener(_onAiTick);
+    _bookChat = BookChatController(
+      store: context.read<FotextStore>(),
+      llm: context.read<LlmClient>(),
+      settings: _settings,
+    );
+    _findCtrl.addListener(() => _recomputeFindHits(keepIndex: false));
     _text.addListener(_onTextChanged);
     _readScroll.addListener(_onReadScroll);
+    _drafts?.registerFlusher(_flushAutoSave);
     unawaited(_load());
+    unawaited(_bookChat.load(widget.bookId, activeChapterId: _activeChapterId));
   }
 
   @override
   void dispose() {
+    _drafts?.unregisterFlusher(_flushAutoSave);
     _saveTimer?.cancel();
     _snapshotTimer?.cancel();
-    _persistNow();
+    if (_dirty) {
+      _pendingContent = _text.text;
+      _pendingCursor = _text.selection.baseOffset < 0
+          ? (_chapter?.cursorOffset ?? 0)
+          : _text.selection.baseOffset;
+      unawaited(_persistNow());
+    }
+    _disposed = true;
     _text.removeListener(_onTextChanged);
     _readScroll.removeListener(_onReadScroll);
     _ai
       ..removeListener(_onAiTick)
       ..dispose();
+    _bookChat.dispose();
+    _findCtrl.dispose();
+    _replaceCtrl.dispose();
     _text.dispose();
     _undo.dispose();
     _readScroll.dispose();
@@ -119,6 +165,11 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
     _chromeHidden.dispose();
     _readProgress.dispose();
     super.dispose();
+  }
+
+  void _flushAutoSave() {
+    _saveTimer?.cancel();
+    if (_dirty) unawaited(_persistNow());
   }
 
   void _onReadScroll() {
@@ -329,11 +380,236 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
           budgetTokens: _settings.contextBudget,
           loreScanWindow: _settings.loreScanWindow,
           anchorChars: _settings.anchorChars,
+          includeAnchor: _settings.useTailAnchor,
+          tailAnchorParagraphs: _settings.useTailAnchor
+              ? _settings.tailAnchorParagraphs
+              : 0,
+          anchorInUserMessage: true,
           includeOutline: true,
           systemPromptOverride: _settings.writingSystemPrompt,
         ),
       ),
     );
+  }
+
+  /// 生成正文前静默生成本章梗概；失败或空输出时弹出「重试 / 使用已有继续 / 取消」。
+  /// 返回 false 表示用户选择取消本次正文生成。
+  Future<bool> _ensureSilentSummaryBeforeWrite(Chapter chapter) async {
+    final workspace = _workspace;
+    if (workspace == null) return true;
+    final hasSource =
+        _text.text.trim().isNotEmpty || chapter.outline.trim().isNotEmpty;
+    if (!hasSource) return true;
+    final llm = context.read<LlmClient>();
+    while (true) {
+      if (!mounted) return false;
+      showFrostedToast(context, '正在静默生成本章梗概…');
+      final req = buildChapterSummaryRequest(
+        book: workspace.book,
+        chapter: chapter.copyWith(content: _text.text),
+        previousChapterSummary: _prevChapter?.summary ?? '',
+      );
+      final result = await runChapterUtilityStream(
+        llm: llm,
+        settings: _settings,
+        slot: ModelRouteSlot.summary,
+        system: req.system,
+        userMessage: req.userMessage,
+        temperature: 0.45,
+      );
+      if (!mounted) return false;
+      if (result.error.isEmpty && result.text.trim().isNotEmpty) {
+        final updated = (_chapter ?? chapter).copyWith(
+          summary: result.text.trim(),
+        );
+        await _repo.saveChapterMeta(updated);
+        if (mounted) _updateChapterInWorkspace(updated);
+        return true;
+      }
+      final hasExisting = chapter.summary.trim().isNotEmpty;
+      final choice = await showFrostedChoices<String>(
+        context,
+        title: '静默生成梗概失败',
+        choices: [
+          FrostedChoice(
+            value: 'retry',
+            label: '重试生成梗概',
+            subtitle: result.error.isNotEmpty ? result.error : '模型返回了空内容',
+            leading: const GlyphIcon(FrostedGlyphs.refresh, size: 18),
+          ),
+          FrostedChoice(
+            value: 'use_existing',
+            label: hasExisting ? '使用已有梗概继续写正文' : '跳过梗概，直接写正文',
+            subtitle: hasExisting ? chapter.summary.trim() : '不写入新梗概，按当前要求继续',
+            leading: const GlyphIcon(Glyphs.chevronForward, size: 18),
+          ),
+          const FrostedChoice(
+            value: 'cancel',
+            label: '取消本次生成',
+            destructive: true,
+            leading: GlyphIcon(Glyphs.close, size: 18),
+          ),
+        ],
+      );
+      if (choice == 'retry') continue;
+      return choice == 'use_existing';
+    }
+  }
+
+  /// 从侧边共创对话一键写入当前章节正文（非空时先确认并自动拍快照）。
+  Future<void> _applyChatBody(String raw) async {
+    final clean = raw.trim();
+    if (clean.isEmpty) return;
+    final current = _text.text;
+    if (current.trim().isNotEmpty) {
+      final ok = await showFrostedConfirm(
+        context,
+        title: '覆盖写入当前章节？',
+        message: '将先为当前正文存一份历史快照，再用这条 AI 回复覆盖并按排版设置缩进。',
+        confirmText: '写入正文',
+        destructive: true,
+      );
+      if (ok != true || !mounted) return;
+      final chapter = _chapter;
+      if (chapter != null) {
+        await _repo.snapshot(
+          chapter.copyWith(content: current, wordCount: countWords(current)),
+          label: '共创对话写入前',
+          skipIfSame: false,
+        );
+      }
+    }
+    final formatted = _settings.firstLineIndent
+        ? normalizeIndent(clean)
+        : clean;
+    _text.value = TextEditingValue(
+      text: formatted,
+      selection: TextSelection.collapsed(offset: formatted.length),
+    );
+    await _persistNow();
+    if (mounted) showFrostedToast(context, '已写入当前章节并自动保存');
+  }
+
+  Future<void> _applyChatSummary(String raw) async {
+    final clean = raw.trim();
+    final chapter = _chapter;
+    if (clean.isEmpty || chapter == null) return;
+    final saved = chapter.copyWith(summary: clean);
+    await _repo.saveChapterMeta(saved);
+    if (!mounted) return;
+    _updateChapterInWorkspace(saved);
+    showFrostedToast(context, '已写入本章梗概');
+  }
+
+  void _openFindReplace([String? initialQuery]) {
+    setState(() {
+      _readMode = false;
+      _showFindBar = true;
+      if (initialQuery != null) _findCtrl.text = initialQuery;
+    });
+    _recomputeFindHits(keepIndex: false);
+  }
+
+  void _closeFindReplace() {
+    if (!_showFindBar) return;
+    setState(() {
+      _showFindBar = false;
+      _findHits = const [];
+      _findIndex = 0;
+    });
+  }
+
+  void _recomputeFindHits({required bool keepIndex, int? selectNearOffset}) {
+    final q = _findCtrl.text;
+    final hits = findAllOccurrences(_text.text, q);
+    var nextIdx = 0;
+    if (hits.isNotEmpty) {
+      if (selectNearOffset != null) {
+        final exact = hits.indexWhere((h) => h >= selectNearOffset);
+        nextIdx = exact >= 0 ? exact : 0;
+      } else if (keepIndex) {
+        nextIdx = _findIndex.clamp(0, hits.length - 1);
+      }
+    }
+    if (mounted) {
+      setState(() {
+        _findHits = hits;
+        _findIndex = nextIdx;
+      });
+    }
+    if (hits.isNotEmpty && !keepIndex && _showFindBar) {
+      _selectFindHit(nextIdx, q.length);
+    }
+  }
+
+  void _selectFindHit(int index, int length) {
+    if (_findHits.isEmpty || length <= 0) return;
+    final clamped = index % _findHits.length;
+    final start = _findHits[clamped].clamp(0, _text.text.length);
+    final end = (start + length).clamp(start, _text.text.length);
+    _text.selection = TextSelection(baseOffset: start, extentOffset: end);
+  }
+
+  void _jumpFind(int delta) {
+    if (_findHits.isEmpty) return;
+    final next = (_findIndex + delta) % _findHits.length;
+    final normalized = next < 0 ? next + _findHits.length : next;
+    setState(() => _findIndex = normalized);
+    _selectFindHit(normalized, _findCtrl.text.length);
+  }
+
+  void _replaceCurrent() {
+    final q = _findCtrl.text;
+    if (q.isEmpty || _findHits.isEmpty) return;
+    final start = _findHits[_findIndex].clamp(0, _text.text.length);
+    final end = (start + q.length).clamp(start, _text.text.length);
+    final replacement = _replaceCtrl.text;
+    final next = _text.text.replaceRange(start, end, replacement);
+    _text.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: start + replacement.length),
+    );
+    _recomputeFindHits(keepIndex: true);
+    if (_findHits.isNotEmpty) {
+      _selectFindHit(_findIndex, q.length);
+    }
+  }
+
+  void _replaceAll() {
+    final q = _findCtrl.text;
+    if (q.isEmpty || _findHits.isEmpty) return;
+    final count = _findHits.length;
+    final replacement = _replaceCtrl.text;
+    final pattern = RegExp(RegExp.escape(q), caseSensitive: false);
+    final next = _text.text.replaceAll(pattern, replacement);
+    _text.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _recomputeFindHits(keepIndex: false);
+    showFrostedToast(context, '已全部替换 $count 处');
+  }
+
+  Future<void> _openBookSearch() async {
+    await _persistNow();
+    final workspace = await _repo.workspace(widget.bookId);
+    if (!mounted || workspace == null) return;
+    final hit = await Navigator.of(context).push<BookSearchHit>(
+      CardPageRoute<BookSearchHit>(
+        builder: (_) => BookSearchPage(workspace: workspace),
+      ),
+    );
+    if (hit == null || !mounted) return;
+    if (hit.chapter.id != _activeChapterId) {
+      await _jumpToChapter(hit.chapter, keepReadMode: false);
+      if (!mounted) return;
+    }
+    setState(() {
+      _readMode = false;
+      _showFindBar = true;
+      _findCtrl.text = hit.query;
+    });
+    _recomputeFindHits(keepIndex: false, selectNearOffset: hit.offset);
   }
 
   ({int start, int end, String text}) _selectionRange() {
@@ -371,6 +647,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
     final spec = await showFormSheet<_AiPromptSpec>(
       context: context,
       builder: (_) => _AiRequirementSheet(
+        chapterId: chapter.id,
         kind: kind,
         initialRequirement: kind.replacesChapter ? chapter.outline : '',
         hasSelection: hasSelection,
@@ -412,6 +689,16 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       await _repo.saveChapterMeta(savedMeta);
       if (!mounted) return;
       _updateChapterInWorkspace(savedMeta);
+    }
+
+    // 若开启「生成正文前静默生成梗概」，先用章节梗概模型总结并写入。
+    final isWritingTask =
+        kind == AiTaskKind.fullChapter ||
+        kind == AiTaskKind.continueWriting ||
+        kind == AiTaskKind.custom;
+    if (isWritingTask && spec.generateSummaryFirst) {
+      final ok = await _ensureSilentSummaryBeforeWrite(_chapter ?? chapter);
+      if (!ok || !mounted) return;
     }
 
     await _persistNow();
@@ -471,6 +758,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
     if (pack == null) return;
 
     setState(() {
+      _pendingCheckpoint = null;
       _summaryAutoSaved = false;
       if (kind == AiTaskKind.summary) {
         _autoSaveSummary = spec.autoWriteSummary;
@@ -515,6 +803,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       userOverride: userOverride,
       maxTokens: maxTokens,
       thinking: kind == AiTaskKind.brainstorm || kind == AiTaskKind.review,
+      checkpointScope: 'chapter:${chapter.id}',
     );
   }
 
@@ -623,8 +912,13 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       return;
     }
     _paragraphKeys.clear();
+    _saveTimer?.cancel();
     _chapter = chapter;
+    _suppressTextListener = true;
     _text.text = chapter.content;
+    _lastSeenText = chapter.content;
+    _suppressTextListener = false;
+    _dirty = false;
     _words.value = chapter.wordCount;
     _baseWords = chapter.wordCount;
     _anchorOffset = chapter.cursorOffset;
@@ -636,7 +930,30 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
     _readProgress.value = 0.0;
     _studio.open(bookId: widget.bookId, chapterId: chapter.id);
     _studio.setWriteMode(!_readMode);
+    _bookChat.focusChapter(chapter.id);
+    _pendingCheckpoint = _ai.current == null
+        ? _ai.readCheckpoint('chapter:${chapter.id}')
+        : null;
     setState(() => _loading = false);
+    if (!_appliedInitialSearch) {
+      _appliedInitialSearch = true;
+      final q = widget.initialFindQuery;
+      final off = widget.initialCursorOffset;
+      if (q != null && q.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          setState(() {
+            _readMode = false;
+            _showFindBar = true;
+            _findCtrl.text = q;
+          });
+          _recomputeFindHits(keepIndex: false, selectNearOffset: off);
+        });
+      } else if (off != null) {
+        _anchorOffset = off.clamp(0, _text.text.length);
+        _text.selection = TextSelection.collapsed(offset: _anchorOffset);
+      }
+    }
     _restartSnapshotTimer();
     if (_readMode) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToAnchor());
@@ -744,31 +1061,73 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
   }
 
   void _onTextChanged() {
-    final words = countWords(_text.text);
+    if (_suppressTextListener) return;
+    final current = _text.text;
+    if (current == _lastSeenText) return;
+    _lastSeenText = current;
+    final words = countWords(current);
     if (words != _words.value) _words.value = words;
-    _dirty = true;
+    _dirty = current != (_chapter?.content ?? '');
     _saveTimer?.cancel();
-    _saveTimer = Timer(
-      Duration(milliseconds: _settings.autoSaveMs),
-      () => unawaited(_persistNow()),
-    );
+    if (_dirty) {
+      _saveTimer = Timer(
+        Duration(milliseconds: _settings.autoSaveMs),
+        () => unawaited(_persistNow()),
+      );
+    }
+    if (_showFindBar) {
+      _recomputeFindHits(keepIndex: true);
+    }
   }
 
-  Future<void> _persistNow() async {
+  Future<void> _persistNow() {
+    _saveTimer?.cancel();
     final chapter = _chapter;
-    if (chapter == null) return;
+    if (chapter == null) return Future<void>.value();
+    if (!_disposed) {
+      _pendingContent = _text.text;
+      _pendingCursor = _text.selection.baseOffset < 0
+          ? chapter.cursorOffset
+          : _text.selection.baseOffset;
+    }
+    final existing = _persistInFlight;
+    if (existing != null) {
+      return existing.then((_) {
+        if (_dirty) return _persistNow();
+      });
+    }
+    final content = _pendingContent;
+    final cursor = _pendingCursor;
+    if (!_dirty && content == chapter.content && cursor == chapter.cursorOffset) {
+      return Future<void>.value();
+    }
     _dirty = false;
+    late final Future<void> tracked;
+    tracked = _doPersist(chapter, content, cursor).whenComplete(() {
+      if (identical(_persistInFlight, tracked)) {
+        _persistInFlight = null;
+      }
+    });
+    _persistInFlight = tracked;
+    return tracked;
+  }
+
+  Future<void> _doPersist(Chapter chapter, String content, int cursor) async {
     final saved = await _repo.saveChapterContent(
       chapter,
-      _text.text,
-      cursorOffset: _text.selection.baseOffset < 0
-          ? chapter.cursorOffset
-          : _text.selection.baseOffset,
+      content,
+      cursorOffset: cursor,
     );
-    _chapter = saved;
-    if (mounted) {
+    if (_chapter?.id == saved.id) {
+      _chapter = saved;
+    }
+    if (mounted && _chapter?.id == saved.id) {
       _updateChapterInWorkspace(saved);
-      _words.value = saved.wordCount;
+      if (_text.text == content) {
+        _words.value = saved.wordCount;
+      } else {
+        _dirty = true;
+      }
     }
   }
 
@@ -976,6 +1335,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       context,
       title: kind == 'foreshadow' ? '伏笔：这条线后面怎么收？' : '待改：哪里不对劲？',
       hint: kind == 'foreshadow' ? '例如：古玉来历，第三卷要交代' : '例如：这段对话太平，缺冲突',
+      draftKey: 'annotation:${_chapter?.id ?? _activeChapterId}:$kind:$index',
     );
     if (body == null || body.trim().isEmpty || !mounted) return;
     final chapter = _chapter;
@@ -1052,6 +1412,11 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       annotations: _annotations,
       snapshots: _snapshots,
       ai: _ai,
+      bookChat: _bookChat,
+      onBuildChatPack: () => _packFor('', _text.text.length),
+      onApplyBody: _applyChatBody,
+      onApplySummary: _applyChatSummary,
+      onNextChapter: () => unawaited(_openOrCreateNextChapter()),
       onChanged: () => unawaited(_reloadPanels()),
       onOpenChapter: (next) =>
           unawaited(_jumpToChapter(next, keepReadMode: _readMode)),
@@ -1068,13 +1433,21 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       builder: (panel) => StatefulBuilder(
         builder: (sheetContext, setSheetState) => StudioPanelView(
           panel: panel,
-          book: workspace.book,
-          chapters: workspace.chapters,
-          chapter: chapter,
+          book: _workspace?.book ?? workspace.book,
+          chapters: _workspace?.chapters ?? workspace.chapters,
+          chapter: _chapter ?? chapter,
           lore: _lore,
           annotations: _annotations,
           snapshots: _snapshots,
           ai: _ai,
+          bookChat: _bookChat,
+          onBuildChatPack: () => _packFor('', _text.text.length),
+          onApplyBody: _applyChatBody,
+          onApplySummary: _applyChatSummary,
+          onNextChapter: () async {
+            await _openOrCreateNextChapter();
+            if (sheetContext.mounted) setSheetState(() {});
+          },
           onChanged: () async {
             await _reloadPanels();
             if (sheetContext.mounted) setSheetState(() {});
@@ -1119,6 +1492,18 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
           leading: const GlyphIcon(Glyphs.chevronForward, size: 18),
         ),
         const FrostedChoice(
+          value: 'find',
+          label: '查找与替换',
+          subtitle: '在本章正文内定位、逐个或全部替换',
+          leading: GlyphIcon(FrostedGlyphs.search, size: 18),
+        ),
+        const FrostedChoice(
+          value: 'book_search',
+          label: '全书搜索',
+          subtitle: '按标题与正文全文检索并跳转定位',
+          leading: GlyphIcon(FrostedGlyphs.search, size: 18),
+        ),
+        const FrostedChoice(
           value: 'toc',
           label: '快速切换章节目录',
           leading: GlyphIcon(FotextGlyphs.shelf, size: 18),
@@ -1137,8 +1522,20 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
         const FrostedChoice(
           value: 'panel',
           label: '打开 AI 面板',
-          subtitle: 'AI 共创 / 细纲梗概 / 设定集 / 快照批注',
+          subtitle: '跟书共创对话 / 细纲梗概 / 设定集 / 快照批注',
           leading: GlyphIcon(FotextGlyphs.ai, size: 18),
+        ),
+        const FrostedChoice(
+          value: 'gen_mode',
+          label: '生成方式与稳定性',
+          subtitle: '非流式接收 / 自动抗截断续写',
+          leading: GlyphIcon(FrostedGlyphs.wrench, size: 18),
+        ),
+        const FrostedChoice(
+          value: 'export',
+          label: '导出书籍',
+          subtitle: '先保存本章，再导出整书或分卷',
+          leading: GlyphIcon(FrostedGlyphs.share, size: 18),
         ),
       ],
     );
@@ -1150,6 +1547,10 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
         await _openChapterSynopsis();
       case 'next_chapter':
         await _openOrCreateNextChapter();
+      case 'find':
+        _openFindReplace();
+      case 'book_search':
+        await _openBookSearch();
       case 'toc':
         await _openChapterToc();
       case 'rename':
@@ -1157,6 +1558,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
           context,
           title: '重命名章节',
           initial: chapter.title,
+          draftKey: 'chapter_rename:${chapter.id}',
         );
         if (name == null || name.trim().isEmpty) return;
         final saved = chapter.copyWith(title: name.trim());
@@ -1170,6 +1572,13 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
         if (mounted) showFrostedToast(context, '已存一个历史版本');
       case 'panel':
         await _openPanelSheet();
+      case 'gen_mode':
+        await showGenerationModeSheet(context);
+      case 'export':
+        await _persistNow();
+        final ws = await _repo.workspace(widget.bookId);
+        if (!mounted || ws == null) return;
+        await showBookExportSheet(context, workspace: ws);
     }
   }
 
@@ -1192,6 +1601,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
       initialText: book.systemPrompt,
       hint: '直接贴入你习惯的 Chatbox 系统提示词；原样置顶发送，不再套默认创作守则外框。留空则沿用全局设置。',
       mode: SystemPromptMode.writing,
+      draftKey: 'quick_sys:book:${book.id}',
     );
     if (next == null || !mounted) return;
     final updated = book.copyWith(systemPrompt: next);
@@ -1254,6 +1664,21 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
           ),
           hiddenListenable: _chromeHidden,
           actions: [
+            if (!context.canShowTwoPane)
+              IconButton(
+                icon: GlyphIcon(
+                  FrostedGlyphs.comment,
+                  size: 19,
+                  color: _bookChat.busy ? context.accent : context.inkSecondary,
+                ),
+                onPressed: _loading
+                    ? null
+                    : () {
+                        _studio.setPanel(StudioPanel.ai);
+                        unawaited(_openPanelSheet());
+                      },
+                tooltip: 'AI 共创对话',
+              ),
             IconButton(
               icon: GlyphIcon(
                 FrostedGlyphs.rule,
@@ -1302,6 +1727,42 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
                         hasNextChapter: _nextChapter != null,
                         review: _ai.current,
                         summaryAutoSaved: _summaryAutoSaved,
+                        pendingCheckpoint: _ai.current == null
+                            ? _pendingCheckpoint
+                            : null,
+                        onRestoreCheckpoint: () {
+                          final ch = _chapter;
+                          if (ch == null) return;
+                          final ok = _ai.restoreCheckpoint(
+                            'chapter:${ch.id}',
+                            insertAt: _text.text.length,
+                          );
+                          if (ok && mounted) {
+                            setState(() => _pendingCheckpoint = null);
+                          }
+                        },
+                        onDismissCheckpoint: () async {
+                          final ch = _chapter;
+                          if (ch != null) {
+                            await _ai.dismissCheckpoint('chapter:${ch.id}');
+                          }
+                          if (mounted) {
+                            setState(() => _pendingCheckpoint = null);
+                          }
+                        },
+                        findBar: _showFindBar
+                            ? _FindReplaceBar(
+                                findCtrl: _findCtrl,
+                                replaceCtrl: _replaceCtrl,
+                                hitIndex: _findIndex,
+                                hitCount: _findHits.length,
+                                onPrev: () => _jumpFind(-1),
+                                onNext: () => _jumpFind(1),
+                                onReplace: _replaceCurrent,
+                                onReplaceAll: _replaceAll,
+                                onClose: _closeFindReplace,
+                              )
+                            : null,
                         onAdopt: _adoptAi,
                         onInsert: _insertAi,
                         onRetry: _retryAi,
@@ -1399,16 +1860,19 @@ class _AiPromptSpec {
     required this.targetWords,
     this.skillBodies = const [],
     this.autoWriteSummary = true,
+    this.generateSummaryFirst = false,
   });
 
   final String requirement;
   final int targetWords;
   final List<String> skillBodies;
   final bool autoWriteSummary;
+  final bool generateSummaryFirst;
 }
 
 class _AiRequirementSheet extends StatefulWidget {
   const _AiRequirementSheet({
+    required this.chapterId,
     required this.kind,
     required this.initialRequirement,
     required this.hasSelection,
@@ -1420,6 +1884,7 @@ class _AiRequirementSheet extends StatefulWidget {
     this.initialAutoWriteSummary = true,
   });
 
+  final String chapterId;
   final AiTaskKind kind;
   final String initialRequirement;
   final bool hasSelection;
@@ -1435,20 +1900,55 @@ class _AiRequirementSheet extends StatefulWidget {
 }
 
 class _AiRequirementSheetState extends State<_AiRequirementSheet> {
+  late final String _defaultWordsText = widget.kind.defaultTargetWords > 0
+      ? '${widget.kind.defaultTargetWords}'
+      : '';
   late final TextEditingController _req = TextEditingController(
     text: widget.initialRequirement,
   );
   late final TextEditingController _wordsCtrl = TextEditingController(
-    text: widget.kind.defaultTargetWords > 0
-        ? '${widget.kind.defaultTargetWords}'
-        : '',
+    text: _defaultWordsText,
   );
+  late final TextDraftBinding _reqDraft;
+  late final TextDraftBinding _wordsDraft;
   late int _targetWords = widget.kind.defaultTargetWords;
   late bool _autoWriteSummary = widget.initialAutoWriteSummary;
   final Set<String> _pickedSkillIds = {};
 
   @override
+  void initState() {
+    super.initState();
+    final store = draftStoreOf(context);
+    _reqDraft = TextDraftBinding(
+      store: store,
+      key: 'ai_req:${widget.chapterId}:${widget.kind.name}',
+      controller: _req,
+      baseline: widget.initialRequirement,
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+    _wordsDraft = TextDraftBinding(
+      store: store,
+      key: 'ai_words:${widget.chapterId}:${widget.kind.name}',
+      controller: _wordsCtrl,
+      baseline: _defaultWordsText,
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+    if (_wordsDraft.restored) {
+      final parsed = int.tryParse(_wordsCtrl.text.trim());
+      _targetWords = (parsed == null || parsed <= 0)
+          ? 0
+          : parsed.clamp(50, 20000);
+    }
+  }
+
+  @override
   void dispose() {
+    _reqDraft.dispose();
+    _wordsDraft.dispose();
     _req.dispose();
     _wordsCtrl.dispose();
     super.dispose();
@@ -1475,12 +1975,16 @@ class _AiRequirementSheetState extends State<_AiRequirementSheet> {
       for (final card in widget.skillCards)
         if (_pickedSkillIds.contains(card.id)) card.body,
     ];
+    _reqDraft.clearAndDetach();
+    _wordsDraft.clearAndDetach();
+    final settings = context.read<FotextSettings>();
     Navigator.of(context).pop(
       _AiPromptSpec(
         requirement: _req.text.trim(),
         targetWords: _targetWords,
         skillBodies: chosenSkills,
         autoWriteSummary: _autoWriteSummary,
+        generateSummaryFirst: settings.autoSummaryBeforeWrite,
       ),
     );
   }
@@ -1543,6 +2047,36 @@ class _AiRequirementSheetState extends State<_AiRequirementSheet> {
                 ),
               ],
             ),
+            const SizedBox(height: 10),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: AiQuickConfigBar(slot: widget.kind.routeSlot)),
+                IconButton(
+                  icon: GlyphIcon(
+                    FrostedGlyphs.wrench,
+                    size: 17,
+                    color: context.inkSecondary,
+                  ),
+                  onPressed: () => showGenerationModeSheet(context),
+                  tooltip: '生成方式与稳定性',
+                ),
+              ],
+            ),
+            if (_reqDraft.restored || _wordsDraft.restored) ...[
+              const SizedBox(height: 8),
+              DraftRestoredBanner(
+                onRestore: () {
+                  _reqDraft.restoreBaseline();
+                  _wordsDraft.restoreBaseline();
+                  if (mounted) {
+                    setState(
+                      () => _targetWords = widget.kind.defaultTargetWords,
+                    );
+                  }
+                },
+              ),
+            ],
             if (showPrevBox) ...[
               const SizedBox(height: 10),
               Container(
@@ -1666,6 +2200,100 @@ class _AiRequirementSheetState extends State<_AiRequirementSheet> {
                 ],
               ),
             ),
+            if (widget.kind == AiTaskKind.fullChapter ||
+                widget.kind == AiTaskKind.continueWriting ||
+                widget.kind == AiTaskKind.custom) ...[
+              const SizedBox(height: 10),
+              Builder(
+                builder: (context) {
+                  final settings = context.watch<FotextSettings>();
+                  return Column(
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '生成正文前静默生成梗概',
+                              style: AppTextStyle.caption1
+                                  .of(context)
+                                  .copyWith(color: context.inkSecondary),
+                            ),
+                          ),
+                          Switch(
+                            value: settings.autoSummaryBeforeWrite,
+                            onChanged: settings.setAutoSummaryBeforeWrite,
+                          ),
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '尾部衔接（仅作当轮前情）',
+                              style: AppTextStyle.caption1
+                                  .of(context)
+                                  .copyWith(color: context.inkSecondary),
+                            ),
+                          ),
+                          if (settings.useTailAnchor) ...[
+                            FrostedTapSurface(
+                              pill: true,
+                              fill: context.scheme.surfaceContainerHighest
+                                  .withValues(alpha: 0.55),
+                              onPressed: settings.tailAnchorParagraphs > 1
+                                  ? () => settings.setTailAnchorParagraphs(
+                                      settings.tailAnchorParagraphs - 1,
+                                    )
+                                  : null,
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                child: Text('−'),
+                              ),
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              child: Text(
+                                '${settings.tailAnchorParagraphs} 段',
+                                style: AppTextStyle.caption2
+                                    .of(context)
+                                    .copyWith(color: context.accent),
+                              ),
+                            ),
+                            FrostedTapSurface(
+                              pill: true,
+                              fill: context.scheme.surfaceContainerHighest
+                                  .withValues(alpha: 0.55),
+                              onPressed: settings.tailAnchorParagraphs < 20
+                                  ? () => settings.setTailAnchorParagraphs(
+                                      settings.tailAnchorParagraphs + 1,
+                                    )
+                                  : null,
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                child: Text('+'),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Switch(
+                            value: settings.useTailAnchor,
+                            onChanged: settings.setUseTailAnchor,
+                          ),
+                        ],
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ],
             if (widget.skillCards.isNotEmpty) ...[
               const SizedBox(height: 12),
               Text(
@@ -2157,6 +2785,10 @@ class _WriteView extends StatelessWidget {
     required this.hasNextChapter,
     this.review,
     this.summaryAutoSaved = false,
+    this.pendingCheckpoint,
+    this.onRestoreCheckpoint,
+    this.onDismissCheckpoint,
+    this.findBar,
     required this.onAdopt,
     required this.onInsert,
     required this.onRetry,
@@ -2181,6 +2813,10 @@ class _WriteView extends StatelessWidget {
   final bool hasNextChapter;
   final AiSuggestion? review;
   final bool summaryAutoSaved;
+  final GenerationCheckpoint? pendingCheckpoint;
+  final VoidCallback? onRestoreCheckpoint;
+  final VoidCallback? onDismissCheckpoint;
+  final Widget? findBar;
   final VoidCallback onAdopt;
   final VoidCallback onInsert;
   final VoidCallback onRetry;
@@ -2213,11 +2849,53 @@ class _WriteView extends StatelessWidget {
             pageBottomInset(context) + 120,
           ),
           children: [
+            if (findBar != null) ...[findBar!, const SizedBox(height: 10)],
+            if (pendingCheckpoint != null && review == null) ...[
+              Container(
+                padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+                decoration: ShapeDecoration(
+                  color: context.accent.withValues(alpha: 0.1),
+                  shape: AppShape.all(context.corner(AppCorner.lg)),
+                ),
+                child: Row(
+                  children: [
+                    GlyphIcon(
+                      FotextGlyphs.history,
+                      size: 15,
+                      color: context.accent,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        pendingCheckpoint!.interrupted
+                            ? '发现上次中断的 AI 草稿（${countWords(pendingCheckpoint!.text)} 字）'
+                            : '发现上次未采纳的 AI 草稿（${countWords(pendingCheckpoint!.text)} 字）',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTextStyle.caption1
+                            .of(context)
+                            .copyWith(color: context.accent),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: onRestoreCheckpoint,
+                      child: const Text('恢复'),
+                    ),
+                    TextButton(
+                      onPressed: onDismissCheckpoint,
+                      child: const Text('丢弃'),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
             // 生成卡片置顶：AI 内容直接从页面最顶端开始逐段呈现，不再压在整章正文下面。
             if (review != null) ...[
               DiffReviewCard(
                 suggestion: review,
                 summaryAutoSaved: summaryAutoSaved,
+                showModelSwitch: true,
                 onAdopt: onAdopt,
                 onInsert: onInsert,
                 onRetry: onRetry,
@@ -2301,6 +2979,116 @@ class _WriteView extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+/// 本章正文内联查找与替换条。
+class _FindReplaceBar extends StatelessWidget {
+  const _FindReplaceBar({
+    required this.findCtrl,
+    required this.replaceCtrl,
+    required this.hitIndex,
+    required this.hitCount,
+    required this.onPrev,
+    required this.onNext,
+    required this.onReplace,
+    required this.onReplaceAll,
+    required this.onClose,
+  });
+
+  final TextEditingController findCtrl;
+  final TextEditingController replaceCtrl;
+  final int hitIndex;
+  final int hitCount;
+  final VoidCallback onPrev;
+  final VoidCallback onNext;
+  final VoidCallback onReplace;
+  final VoidCallback onReplaceAll;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final counter = findCtrl.text.isEmpty
+        ? ''
+        : (hitCount == 0 ? '0/0' : '${hitIndex + 1}/$hitCount');
+    return FrostedCard(
+      padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: findCtrl,
+                  autofocus: findCtrl.text.isEmpty,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    hintText: '查找本章正文…',
+                  ),
+                ),
+              ),
+              if (counter.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Text(
+                    counter,
+                    style: AppTextStyle.caption2
+                        .of(context)
+                        .copyWith(color: context.inkSecondary),
+                  ),
+                ),
+              IconButton(
+                icon: const GlyphIcon(FotextGlyphs.chevronUp, size: 16),
+                onPressed: hitCount > 0 ? onPrev : null,
+                tooltip: '上一处',
+              ),
+              IconButton(
+                icon: const GlyphIcon(Glyphs.chevronDown, size: 16),
+                onPressed: hitCount > 0 ? onNext : null,
+                tooltip: '下一处',
+              ),
+              IconButton(
+                icon: const GlyphIcon(Glyphs.close, size: 17),
+                onPressed: onClose,
+                tooltip: '关闭查找',
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: replaceCtrl,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    hintText: '替换为…',
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: hitCount > 0 ? onReplace : null,
+                child: const Text('替换'),
+              ),
+              TextButton(
+                onPressed: hitCount > 0 ? onReplaceAll : null,
+                child: const Text('全部'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

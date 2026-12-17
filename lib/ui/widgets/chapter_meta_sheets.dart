@@ -8,12 +8,16 @@ import 'package:provider/provider.dart';
 
 import '../../core/chapter_ai_helper.dart';
 import '../../core/llm/llm_client.dart';
+import '../../core/llm/provider_models.dart';
 import '../../data/book_repo.dart';
+import '../../data/draft_store.dart';
 import '../../data/models.dart';
 import '../../data/settings.dart';
 import '../theme.dart';
 import 'common.dart';
+import 'draft_binding.dart';
 import 'glyphs.dart';
+import 'model_switch_pill.dart';
 
 /// 弹出「AI 生成章节标题」面板：自动基于本章正文/梗概/细纲生成 5 个候选标题，
 /// 支持风格偏好、一键保留「第X章」编号前缀、轻点直接采用或微调保存。
@@ -95,6 +99,8 @@ class _AiTitleSheetState extends State<_AiTitleSheet> {
   String _error = '';
   String _warning = '';
   bool _editingCustom = false;
+  late final TextDraftBinding _styleDraft;
+  late final TextDraftBinding _customDraft;
 
   bool get _hasSource =>
       widget.chapter.content.trim().isNotEmpty ||
@@ -105,6 +111,28 @@ class _AiTitleSheetState extends State<_AiTitleSheet> {
   void initState() {
     super.initState();
     _customCtrl.text = widget.chapter.title;
+    final store = draftStoreOf(context);
+    _styleDraft = TextDraftBinding(
+      store: store,
+      key: 'ai_title_style:${widget.chapter.id}',
+      controller: _styleCtrl,
+      baseline: '',
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+    _customDraft = TextDraftBinding(
+      store: store,
+      key: 'ai_title_custom:${widget.chapter.id}',
+      controller: _customCtrl,
+      baseline: widget.chapter.title,
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+    if (_customDraft.restored) {
+      _editingCustom = true;
+    }
     if (_hasSource) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_generate());
@@ -115,6 +143,8 @@ class _AiTitleSheetState extends State<_AiTitleSheet> {
   @override
   void dispose() {
     _cancel?.cancel();
+    _styleDraft.dispose();
+    _customDraft.dispose();
     _styleCtrl.dispose();
     _customCtrl.dispose();
     super.dispose();
@@ -152,6 +182,7 @@ class _AiTitleSheetState extends State<_AiTitleSheet> {
     final result = await runChapterUtilityStream(
       llm: llm,
       settings: settings,
+      slot: ModelRouteSlot.title,
       system: prompt.system,
       userMessage: prompt.userMessage,
       temperature: 0.8,
@@ -189,6 +220,8 @@ class _AiTitleSheetState extends State<_AiTitleSheet> {
   void _pick(String title) {
     final clean = title.trim();
     if (clean.isEmpty) return;
+    _styleDraft.clearAndDetach();
+    _customDraft.clearAndDetach();
     Navigator.of(context).pop(clean);
   }
 
@@ -266,6 +299,18 @@ class _AiTitleSheetState extends State<_AiTitleSheet> {
                     ),
                 ],
               ),
+              const SizedBox(height: 10),
+              AiQuickConfigBar(slot: ModelRouteSlot.title, enabled: !_busy),
+              if (_styleDraft.restored || _customDraft.restored) ...[
+                const SizedBox(height: 8),
+                DraftRestoredBanner(
+                  onRestore: () {
+                    _styleDraft.restoreBaseline();
+                    _customDraft.restoreBaseline();
+                    if (mounted) setState(() => _editingCustom = false);
+                  },
+                ),
+              ],
               const SizedBox(height: 10),
               TextField(
                 controller: _styleCtrl,
@@ -511,15 +556,23 @@ class _ChapterSynopsisSheet extends StatefulWidget {
 class _ChapterSynopsisSheetState extends State<_ChapterSynopsisSheet> {
   static const _wordPresets = <int>[0, 150, 250, 400, 600];
 
+  late final BookRepo _repo = context.read<BookRepo>();
+  late final FotextSettings _settings = context.read<FotextSettings>();
+  late final TextDraftStore? _drafts = draftStoreOf(context);
   late final TextEditingController _summaryCtrl = TextEditingController(
     text: widget.chapter.summary,
   );
   final TextEditingController _hintCtrl = TextEditingController();
+  late final TextDraftBinding _hintDraft;
 
   late Chapter _latestChapter = widget.chapter;
+  late String _lastSummaryText = widget.chapter.summary;
+  Timer? _saveTimer;
   LlmCancelToken? _cancel;
   int _targetWords = 250;
   bool _busy = false;
+  bool _dirty = false;
+  bool _suppressSummarySave = false;
   bool _autoSaved = false;
   String _error = '';
   String _warning = '';
@@ -527,7 +580,14 @@ class _ChapterSynopsisSheetState extends State<_ChapterSynopsisSheet> {
   @override
   void initState() {
     super.initState();
+    _hintDraft = TextDraftBinding(
+      store: _drafts,
+      key: 'chapter_summary_hint:${widget.chapter.id}',
+      controller: _hintCtrl,
+      baseline: '',
+    );
     _summaryCtrl.addListener(_onTextChanged);
+    _drafts?.registerFlusher(_flushSummary);
     if (widget.autoSummarize) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_summarizeAndSave());
@@ -538,6 +598,12 @@ class _ChapterSynopsisSheetState extends State<_ChapterSynopsisSheet> {
   @override
   void dispose() {
     _cancel?.cancel();
+    _drafts?.unregisterFlusher(_flushSummary);
+    _saveTimer?.cancel();
+    if (_dirty && !_busy) {
+      unawaited(_persistSummary(_summaryCtrl.text));
+    }
+    _hintDraft.dispose();
     _summaryCtrl
       ..removeListener(_onTextChanged)
       ..dispose();
@@ -545,15 +611,42 @@ class _ChapterSynopsisSheetState extends State<_ChapterSynopsisSheet> {
     super.dispose();
   }
 
+  void _flushSummary() {
+    _saveTimer?.cancel();
+    if (_dirty && !_busy) {
+      unawaited(_persistSummary(_summaryCtrl.text));
+    }
+  }
+
   void _onTextChanged() {
+    final current = _summaryCtrl.text;
+    if (current != _lastSummaryText) {
+      _lastSummaryText = current;
+      if (!_suppressSummarySave && !_busy) {
+        _dirty = current.trim() != _latestChapter.summary.trim();
+        _saveTimer?.cancel();
+        if (_dirty) {
+          _autoSaved = false;
+          _saveTimer = Timer(
+            Duration(milliseconds: _settings.autoSaveMs),
+            () async {
+              if (!_dirty || _busy) return;
+              await _persistSummary(_summaryCtrl.text);
+              if (mounted) setState(() => _autoSaved = true);
+            },
+          );
+        }
+      }
+    }
     if (mounted) setState(() {});
   }
 
   Future<Chapter> _persistSummary(String raw) async {
-    final repo = context.read<BookRepo>();
+    _saveTimer?.cancel();
     final updated = _latestChapter.copyWith(summary: raw.trim());
-    await repo.saveChapterMeta(updated);
     _latestChapter = updated;
+    _dirty = false;
+    await _repo.saveChapterMeta(updated);
     widget.onSaved?.call(updated);
     return updated;
   }
@@ -592,16 +685,20 @@ class _ChapterSynopsisSheetState extends State<_ChapterSynopsisSheet> {
     final result = await runChapterUtilityStream(
       llm: llm,
       settings: settings,
+      slot: ModelRouteSlot.summary,
       system: prompt.system,
       userMessage: prompt.userMessage,
       temperature: 0.45,
       cancelToken: cancel,
       onDelta: (body, _) {
         if (!mounted || cancel.isCancelled) return;
+        _suppressSummarySave = true;
         _summaryCtrl.value = TextEditingValue(
           text: body,
           selection: TextSelection.collapsed(offset: body.length),
         );
+        _lastSummaryText = body;
+        _suppressSummarySave = false;
       },
     );
 
@@ -609,11 +706,16 @@ class _ChapterSynopsisSheetState extends State<_ChapterSynopsisSheet> {
     if (result.error.isEmpty &&
         !cancel.isCancelled &&
         result.text.trim().isNotEmpty) {
+      final clean = result.text.trim();
+      _suppressSummarySave = true;
       _summaryCtrl.value = TextEditingValue(
-        text: result.text.trim(),
-        selection: TextSelection.collapsed(offset: result.text.trim().length),
+        text: clean,
+        selection: TextSelection.collapsed(offset: clean.length),
       );
-      await _persistSummary(result.text.trim());
+      _lastSummaryText = clean;
+      _suppressSummarySave = false;
+      await _persistSummary(clean);
+      _hintDraft.clearAndDetach();
       if (!mounted) return;
       setState(() {
         _busy = false;
@@ -716,11 +818,13 @@ class _ChapterSynopsisSheetState extends State<_ChapterSynopsisSheet> {
               ),
               const SizedBox(height: 8),
               Text(
-                '写入后自动加入全书剧情记忆链，新建或续写下一章时自动带入 AI 上下文。',
+                '写入后自动加入全书剧情记忆链，新建或续写下一章时自动带入 AI 上下文（编辑时也会自动保存）。',
                 style: AppTextStyle.caption2
                     .of(context)
                     .copyWith(color: context.inkSecondary, height: 1.4),
               ),
+              const SizedBox(height: 8),
+              AiQuickConfigBar(slot: ModelRouteSlot.summary, enabled: !_busy),
               if (_error.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 _SheetAlert(message: _error, isError: true),
