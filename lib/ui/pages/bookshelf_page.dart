@@ -12,6 +12,8 @@ import '../chrome.dart';
 import '../nav.dart';
 import '../studio_state.dart';
 import '../theme.dart';
+import '../widgets/back_to_top_overlay.dart';
+import '../widgets/book_cover.dart';
 import '../widgets/book_export_sheet.dart';
 import '../widgets/common.dart';
 import '../widgets/draft_binding.dart';
@@ -27,6 +29,7 @@ class BookshelfPage extends StatefulWidget {
 }
 
 class _BookshelfPageState extends State<BookshelfPage> {
+  final ScrollController _scroll = ScrollController();
   List<Book> _books = const [];
   int _today = 0;
   int _goal = 2000;
@@ -38,6 +41,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -97,6 +106,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
       context,
       title: book.title,
       choices: [
+        const FrostedChoice(
+          value: 'cover',
+          label: '自定义封面',
+          subtitle: '从本地选图、更换配色或恢复默认封面',
+          leading: GlyphIcon(FrostedGlyphs.image, size: 18),
+        ),
         FrostedChoice(
           value: 'pin',
           label: book.pinned ? '取消置顶' : '置顶',
@@ -123,6 +138,10 @@ class _BookshelfPageState extends State<BookshelfPage> {
     );
     if (action == null || !mounted) return;
     switch (action) {
+      case 'cover':
+        final updated = await showBookCoverSheet(context, book: book);
+        if (updated != null && mounted) await _load();
+        return;
       case 'pin':
         await repo.saveBook(book.copyWith(pinned: !book.pinned));
       case 'export':
@@ -217,8 +236,11 @@ class _BookshelfPageState extends State<BookshelfPage> {
                   child: const Text('新建作品'),
                 ),
               )
-            : CustomScrollView(
-                slivers: [
+            : ScrollBackToTopOverlay(
+                controller: _scroll,
+                child: CustomScrollView(
+                  controller: _scroll,
+                  slivers: [
                   // 顶栏是浮在正文上的一层，正文从屏幕顶部开始画：
                   // 这里留出它的高度，否则今日卡会被顶栏整个盖住。
                   SliverToBoxAdapter(
@@ -301,6 +323,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
                       ),
                     ),
                 ],
+                ),
               ),
       ),
     );
@@ -432,7 +455,7 @@ class _BookTile extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(child: _BookCover(book: book)),
+          Expanded(child: BookCover(book: book)),
           const SizedBox(height: 8),
           Text(
             book.title,
@@ -474,7 +497,7 @@ class _BookRow extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       child: Row(
         children: [
-          SizedBox(width: 52, height: 72, child: _BookCover(book: book)),
+          SizedBox(width: 52, height: 72, child: BookCover(book: book)),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
@@ -543,70 +566,6 @@ class _BookRow extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// 渐变封面：主色 + 一枚柔光，没有封面图时也不显得空。
-class _BookCover extends StatelessWidget {
-  const _BookCover({required this.book});
-
-  final Book book;
-
-  @override
-  Widget build(BuildContext context) {
-    final base = Color(book.accentArgb);
-    final dark = context.isDark;
-    final top = Color.lerp(base, const Color(0xFFFFFFFF), dark ? 0.08 : 0.24)!;
-    final bottom = Color.lerp(
-      base,
-      const Color(0xFF000000),
-      dark ? 0.42 : 0.24,
-    )!;
-    return RepaintBoundary(
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(context.corner(AppCorner.md)),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [top, bottom],
-            ),
-          ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              Positioned(
-                right: -18,
-                top: -18,
-                child: Container(
-                  width: 78,
-                  height: 78,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: const Color(0xFFFFFFFF).withValues(alpha: 0.12),
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(10),
-                child: Align(
-                  alignment: Alignment.bottomLeft,
-                  child: Text(
-                    book.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTextStyle.footnote
-                        .of(context, emphasized: true)
-                        .copyWith(color: const Color(0xFFFFFFFF), height: 1.25),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

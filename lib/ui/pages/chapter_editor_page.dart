@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
@@ -24,6 +25,7 @@ import '../book_chat_controller.dart';
 import '../studio_state.dart';
 import '../theme.dart';
 import '../widgets/ai_command_bar.dart';
+import '../widgets/back_to_top_overlay.dart';
 import '../widgets/book_export_sheet.dart';
 import '../widgets/chapter_meta_sheets.dart';
 import '../widgets/common.dart';
@@ -75,6 +77,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
   final ValueNotifier<bool> _chromeHidden = ValueNotifier<bool>(false);
   final ValueNotifier<double> _readProgress = ValueNotifier<double>(0.0);
   final Map<int, GlobalKey> _paragraphKeys = {};
+  final GlobalKey _reviewCardKey = GlobalKey();
 
   late String _activeChapterId = widget.chapterId;
   Chapter? _chapter;
@@ -181,22 +184,58 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
     }
   }
 
+  bool _shouldPlaceReviewAfterBody(AiSuggestion? review, bool hasBody) {
+    if (review == null || !hasBody) return false;
+    return review.kind == AiTaskKind.continueWriting ||
+        (review.kind == AiTaskKind.custom && review.target.isEmpty);
+  }
+
+  void _scrollToReviewCard({required bool afterBody}) {
+    if (!mounted || !_writeScroll.hasClients) return;
+    final disabled = context.disableAnimations;
+    double target = 0;
+    if (afterBody) {
+      final renderObject = _reviewCardKey.currentContext?.findRenderObject();
+      final viewport = renderObject == null
+          ? null
+          : RenderAbstractViewport.maybeOf(renderObject);
+      if (renderObject != null && viewport != null) {
+        final cardTop = viewport.getOffsetToReveal(renderObject, 0.0).offset;
+        final topMargin = pageTopInset(context) + 140;
+        target = (cardTop - topMargin).clamp(
+          0.0,
+          _writeScroll.position.maxScrollExtent,
+        );
+      } else {
+        target = _writeScroll.position.maxScrollExtent;
+      }
+    }
+    if (disabled) {
+      _writeScroll.jumpTo(target);
+    } else {
+      _writeScroll.animateTo(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
   void _onAiTick() {
     if (!mounted) return;
     final cur = _ai.current;
     final streaming = cur?.streaming ?? false;
     setState(() {});
 
-    // 刚启动生成时滚动到页面最顶端，让正文从顶端开始逐段呈现。
+    // 刚启动生成时自动滚到合适位置：续写模式落到前一段正文与生成框衔接处，整章/润色/总结保持置顶。
     if (cur != null && !_aiAutoScrolled) {
       _aiAutoScrolled = true;
+      final afterBody = _shouldPlaceReviewAfterBody(
+        cur,
+        _text.text.trim().isNotEmpty,
+      );
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_writeScroll.hasClients) return;
-        _writeScroll.animateTo(
-          0,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
-        );
+        _scrollToReviewCard(afterBody: afterBody);
       });
     } else if (cur == null) {
       _aiAutoScrolled = false;
@@ -1042,6 +1081,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
     if (!mounted) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_readScroll.hasClients) _readScroll.jumpTo(0);
+      if (_writeScroll.hasClients) _writeScroll.jumpTo(0);
     });
   }
 
@@ -1702,6 +1742,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
                     ? _ReadView(
                         text: _text.text,
                         scroll: _readScroll,
+                        chromeHidden: _chromeHidden,
                         sentences: _annotations,
                         paragraphKeys: _paragraphKeys,
                         appended: _readAppended,
@@ -1720,6 +1761,7 @@ class _ChapterEditorPageState extends State<ChapterEditorPage> {
                         focus: _focus,
                         undo: _undo,
                         scroll: _writeScroll,
+                        reviewCardKey: _reviewCardKey,
                         words: _words,
                         baseWords: _baseWords,
                         chapter: chapter,
@@ -2778,6 +2820,7 @@ class _WriteView extends StatelessWidget {
     required this.focus,
     required this.undo,
     required this.scroll,
+    required this.reviewCardKey,
     required this.words,
     required this.baseWords,
     required this.chapter,
@@ -2806,6 +2849,7 @@ class _WriteView extends StatelessWidget {
   final FocusNode focus;
   final UndoHistoryController undo;
   final ScrollController scroll;
+  final GlobalKey reviewCardKey;
   final ValueListenable<int> words;
   final int baseWords;
   final Chapter? chapter;
@@ -2829,6 +2873,44 @@ class _WriteView extends StatelessWidget {
   final VoidCallback onContinueFromPrev;
   final VoidCallback onNextChapter;
 
+  Widget _buildDividerLabel(BuildContext context, String label) => Padding(
+    padding: const EdgeInsets.only(top: 16, bottom: 10),
+    child: Row(
+      children: [
+        Text(
+          label,
+          style: AppTextStyle.caption2
+              .of(context)
+              .copyWith(color: context.inkTertiary),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Container(
+            height: 0.5,
+            color: context.scheme.outlineVariant.withValues(alpha: 0.5),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _buildReviewCard(AiSuggestion review) => KeyedSubtree(
+    key: reviewCardKey,
+    child: DiffReviewCard(
+      suggestion: review,
+      summaryAutoSaved: summaryAutoSaved,
+      showModelSwitch: true,
+      onAdopt: onAdopt,
+      onInsert: onInsert,
+      onRetry: onRetry,
+      onContinue: onContinue,
+      onDiscard: onDiscard,
+      onStop: onStop,
+      onEditSummary: onOpenSynopsis,
+      onNextChapter: onNextChapter,
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final style = ParagraphStyleScope.of(context);
@@ -2837,136 +2919,124 @@ class _WriteView extends StatelessWidget {
     final chapter = this.chapter;
     final prev = prevChapter;
     final hasPrevSummary = prev != null && prev.summary.trim().isNotEmpty;
+    final reviewAfterBody =
+        review != null &&
+        hasBody &&
+        (review.kind == AiTaskKind.continueWriting ||
+            (review.kind == AiTaskKind.custom && review.target.isEmpty));
 
     return Stack(
+      fit: StackFit.expand,
       children: [
-        ListView(
+        ScrollBackToTopOverlay(
           controller: scroll,
-          padding: EdgeInsets.fromLTRB(
-            context.pageHorizontalPadding,
-            pageTopInset(context),
-            context.pageHorizontalPadding,
-            pageBottomInset(context) + 120,
-          ),
-          children: [
-            if (findBar != null) ...[findBar!, const SizedBox(height: 10)],
-            if (pendingCheckpoint != null && review == null) ...[
-              Container(
-                padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
-                decoration: ShapeDecoration(
-                  color: context.accent.withValues(alpha: 0.1),
-                  shape: AppShape.all(context.corner(AppCorner.lg)),
-                ),
-                child: Row(
-                  children: [
-                    GlyphIcon(
-                      FotextGlyphs.history,
-                      size: 15,
-                      color: context.accent,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        pendingCheckpoint!.interrupted
-                            ? '发现上次中断的 AI 草稿（${countWords(pendingCheckpoint!.text)} 字）'
-                            : '发现上次未采纳的 AI 草稿（${countWords(pendingCheckpoint!.text)} 字）',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppTextStyle.caption1
-                            .of(context)
-                            .copyWith(color: context.accent),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: onRestoreCheckpoint,
-                      child: const Text('恢复'),
-                    ),
-                    TextButton(
-                      onPressed: onDismissCheckpoint,
-                      child: const Text('丢弃'),
-                    ),
-                  ],
-                ),
+          child: Scrollbar(
+            key: const ValueKey('chapter-editor-write-scrollbar'),
+            controller: scroll,
+            thumbVisibility: true,
+            padding: const EdgeInsets.only(top: 4, bottom: 56),
+            child: SingleChildScrollView(
+              controller: scroll,
+              padding: EdgeInsets.fromLTRB(
+                context.pageHorizontalPadding,
+                pageTopInset(context),
+                context.pageHorizontalPadding,
+                pageBottomInset(context) + 120,
               ),
-              const SizedBox(height: 10),
-            ],
-            // 生成卡片置顶：AI 内容直接从页面最顶端开始逐段呈现，不再压在整章正文下面。
-            if (review != null) ...[
-              DiffReviewCard(
-                suggestion: review,
-                summaryAutoSaved: summaryAutoSaved,
-                showModelSwitch: true,
-                onAdopt: onAdopt,
-                onInsert: onInsert,
-                onRetry: onRetry,
-                onContinue: onContinue,
-                onDiscard: onDiscard,
-                onStop: onStop,
-                onEditSummary: onOpenSynopsis,
-                onNextChapter: onNextChapter,
-              ),
-              if (hasBody) ...[
-                Padding(
-                  padding: const EdgeInsets.only(top: 16, bottom: 10),
-                  child: Row(
-                    children: [
-                      Text(
-                        '当前原稿',
-                        style: AppTextStyle.caption2
-                            .of(context)
-                            .copyWith(color: context.inkTertiary),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (findBar != null) ...[findBar!, const SizedBox(height: 10)],
+                  if (pendingCheckpoint != null && review == null) ...[
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+                      decoration: ShapeDecoration(
+                        color: context.accent.withValues(alpha: 0.1),
+                        shape: AppShape.all(context.corner(AppCorner.lg)),
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Container(
-                          height: 0.5,
-                          color: context.scheme.outlineVariant.withValues(
-                            alpha: 0.5,
+                      child: Row(
+                        children: [
+                          GlyphIcon(
+                            FotextGlyphs.history,
+                            size: 15,
+                            color: context.accent,
                           ),
-                        ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              pendingCheckpoint!.interrupted
+                                  ? '发现上次中断的 AI 草稿（${countWords(pendingCheckpoint!.text)} 字）'
+                                  : '发现上次未采纳的 AI 草稿（${countWords(pendingCheckpoint!.text)} 字）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTextStyle.caption1
+                                  .of(context)
+                                  .copyWith(color: context.accent),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: onRestoreCheckpoint,
+                            child: const Text('恢复'),
+                          ),
+                          TextButton(
+                            onPressed: onDismissCheckpoint,
+                            child: const Text('丢弃'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  // 整章生成 / 润色 / 总结仍置顶展示；续写与文末自由写作紧跟前一段正文之后出现。
+                  if (review != null && !reviewAfterBody) ...[
+                    _buildReviewCard(review),
+                    if (hasBody) _buildDividerLabel(context, '当前原稿'),
+                  ] else if (chapter != null) ...[
+                    _ChapterMetaStrip(
+                      chapter: chapter,
+                      hasBody: hasBody,
+                      hasNextChapter: hasNextChapter,
+                      onAiTitle: onAiTitle,
+                      onOpenSynopsis: onOpenSynopsis,
+                      onQuickSummarize: onQuickSummarize,
+                      onNextChapter: onNextChapter,
+                    ),
+                    if (!hasBody && hasPrevSummary) ...[
+                      const SizedBox(height: 8),
+                      _PrevSynopsisBridgeCard(
+                        prevChapter: prev,
+                        onContinue: onContinueFromPrev,
                       ),
                     ],
-                  ),
-                ),
-              ],
-            ] else if (chapter != null) ...[
-              // 非生成态：展示章节梗概、AI 起标题、AI 总结与写下一章快捷属性条。
-              _ChapterMetaStrip(
-                chapter: chapter,
-                hasBody: hasBody,
-                hasNextChapter: hasNextChapter,
-                onAiTitle: onAiTitle,
-                onOpenSynopsis: onOpenSynopsis,
-                onQuickSummarize: onQuickSummarize,
-                onNextChapter: onNextChapter,
+                    const SizedBox(height: 12),
+                  ],
+                  if (review == null || hasBody)
+                    TextField(
+                      controller: controller,
+                      focusNode: focus,
+                      undoController: undo,
+                      expands: false,
+                      minLines: reviewAfterBody
+                          ? 1
+                          : (review != null ? 4 : 12),
+                      maxLines: null,
+                      keyboardType: TextInputType.multiline,
+                      textInputAction: TextInputAction.newline,
+                      style: style.bodyStyle(context),
+                      decoration: InputDecoration.collapsed(
+                        hintText: hasPrevSummary
+                            ? '已接入上一章梗概：点击上方「按上章续写」或下方任意 AI 功能，输入要求与字数即可开写本章…'
+                            : '纯 AI 写作模式：点击下方任意 AI 功能，输入你的写作要求并限定字数即可生成正文…',
+                      ),
+                    ),
+                  if (review != null && reviewAfterBody) ...[
+                    _buildDividerLabel(context, '接续上文生成'),
+                    _buildReviewCard(review),
+                  ],
+                ],
               ),
-              if (!hasBody && hasPrevSummary) ...[
-                const SizedBox(height: 8),
-                _PrevSynopsisBridgeCard(
-                  prevChapter: prev,
-                  onContinue: onContinueFromPrev,
-                ),
-              ],
-              const SizedBox(height: 12),
-            ],
-            if (review == null || hasBody)
-              TextField(
-                controller: controller,
-                focusNode: focus,
-                undoController: undo,
-                expands: false,
-                minLines: review != null ? 4 : 12,
-                maxLines: null,
-                keyboardType: TextInputType.multiline,
-                textInputAction: TextInputAction.newline,
-                style: style.bodyStyle(context),
-                decoration: InputDecoration.collapsed(
-                  hintText: hasPrevSummary
-                      ? '已接入上一章梗概：点击上方「按上章续写」或下方任意 AI 功能，输入要求与字数即可开写本章…'
-                      : '纯 AI 写作模式：点击下方任意 AI 功能，输入你的写作要求并限定字数即可生成正文…',
-                ),
-              ),
-          ],
+            ),
+          ),
         ),
         if (review == null)
           Positioned(
@@ -3369,6 +3439,7 @@ class _ReadView extends StatelessWidget {
   const _ReadView({
     required this.text,
     required this.scroll,
+    required this.chromeHidden,
     required this.sentences,
     required this.paragraphKeys,
     required this.appended,
@@ -3383,6 +3454,7 @@ class _ReadView extends StatelessWidget {
 
   final String text;
   final ScrollController scroll;
+  final ValueListenable<bool> chromeHidden;
   final List<Annotation> sentences;
   final Map<int, GlobalKey> paragraphKeys;
   final List<Chapter> appended;
@@ -3403,27 +3475,30 @@ class _ReadView extends StatelessWidget {
       if (note.resolved) continue;
       notes.putIfAbsent(note.paragraphIndex, () => []).add(note);
     }
-    return LayoutBuilder(
-      builder: (context, constraints) => GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        // 左 28% 向上快翻、右 28% 向下快翻、中间 44% 显隐顶栏与快速翻页底栏。
-        onTapUp: (details) {
-          final width = constraints.maxWidth;
-          final dx = details.localPosition.dx;
-          if (width > 0 && dx < width * 0.28) {
-            onPageUp();
-          } else if (width > 0 && dx > width * 0.72) {
-            onPageDown();
-          } else {
-            onTapCenter();
-          }
-        },
-        child: NotificationListener<ScrollNotification>(
-          onNotification: (notification) {
-            if (notification.metrics.extentAfter < 200) onReachEnd();
-            return false;
+    return ScrollBackToTopOverlay(
+      controller: scroll,
+      hiddenChromeListenable: chromeHidden,
+      child: LayoutBuilder(
+        builder: (context, constraints) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          // 左 28% 向上快翻、右 28% 向下快翻、中间 44% 显隐顶栏与快速翻页底栏。
+          onTapUp: (details) {
+            final width = constraints.maxWidth;
+            final dx = details.localPosition.dx;
+            if (width > 0 && dx < width * 0.28) {
+              onPageUp();
+            } else if (width > 0 && dx > width * 0.72) {
+              onPageDown();
+            } else {
+              onTapCenter();
+            }
           },
-          child: ListView(
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification.metrics.extentAfter < 200) onReachEnd();
+              return false;
+            },
+            child: ListView(
             controller: scroll,
             padding: EdgeInsets.fromLTRB(
               context.pageHorizontalPadding + 4,
@@ -3536,6 +3611,7 @@ class _ReadView extends StatelessWidget {
           ),
         ),
       ),
+    ),
     );
   }
 }

@@ -24,6 +24,7 @@ import '../chrome.dart';
 import '../nav.dart';
 import '../tavern_controller.dart';
 import '../theme.dart';
+import '../widgets/back_to_top_overlay.dart';
 import '../widgets/common.dart';
 import '../widgets/context_pill.dart';
 import '../widgets/draft_binding.dart';
@@ -626,38 +627,41 @@ class _TavernChatPageState extends State<TavernChatPage> {
                     child: const Text('让角色先说'),
                   ),
                 )
-              : ListView.builder(
+              : ScrollBackToTopOverlay(
                   controller: _scroll,
-                  padding: EdgeInsets.fromLTRB(
-                    context.pageHorizontalPadding,
-                    pageTopInset(context),
-                    context.pageHorizontalPadding,
-                    16,
+                  child: ListView.builder(
+                    controller: _scroll,
+                    padding: EdgeInsets.fromLTRB(
+                      context.pageHorizontalPadding,
+                      pageTopInset(context),
+                      context.pageHorizontalPadding,
+                      16,
+                    ),
+                    itemCount: _ctrl.messages.length,
+                    itemBuilder: (context, index) {
+                      final msg = _ctrl.messages[index];
+                      final isStreaming =
+                          _ctrl.busy && _ctrl.streamingMessageId == msg.id;
+                      final rendered = isStreaming
+                          ? msg.activeText
+                          : _ctrl.renderForDisplay(msg, index);
+                      final speakerAvatar = _avatarForMessage(msg);
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: _MessageBubble(
+                          message: msg,
+                          index: index,
+                          isLast: index == _ctrl.messages.length - 1,
+                          renderedText: rendered,
+                          avatarPath: speakerAvatar,
+                          streaming: isStreaming,
+                          busy: _ctrl.busy,
+                          onSwipe: (target) => _ctrl.swipeMessage(msg, target),
+                          onMenu: () => _messageMenu(msg, index),
+                        ),
+                      );
+                    },
                   ),
-                  itemCount: _ctrl.messages.length,
-                  itemBuilder: (context, index) {
-                    final msg = _ctrl.messages[index];
-                    final isStreaming =
-                        _ctrl.busy && _ctrl.streamingMessageId == msg.id;
-                    final rendered = isStreaming
-                        ? msg.activeText
-                        : _ctrl.renderForDisplay(msg, index);
-                    final speakerAvatar = _avatarForMessage(msg);
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: _MessageBubble(
-                        message: msg,
-                        index: index,
-                        isLast: index == _ctrl.messages.length - 1,
-                        renderedText: rendered,
-                        avatarPath: speakerAvatar,
-                        streaming: isStreaming,
-                        busy: _ctrl.busy,
-                        onSwipe: (target) => _ctrl.swipeMessage(msg, target),
-                        onMenu: () => _messageMenu(msg, index),
-                      ),
-                    );
-                  },
                 ),
         ),
         if (_ctrl.pendingCheckpoint case final ckpt?)

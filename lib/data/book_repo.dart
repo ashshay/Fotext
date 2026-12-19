@@ -1,3 +1,9 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
 import '../core/chapter_ai_helper.dart' show stripChapterNumberPrefix;
 import '../core/novel_format.dart' show cnNumber;
 import '../ui/theme.dart' show dayKey;
@@ -35,9 +41,105 @@ class BookWorkspace {
 /// 所有「字数」「今日码字」的记账都在这里做，UI 只负责喊一声保存，避免同一
 /// 段增减去三个地方各算一次。
 class BookRepo {
-  BookRepo({required this.store});
+  BookRepo({required this.store, Directory? assetsRootOverride})
+    : _assetsRootOverride = assetsRootOverride;
 
   final FotextStore store;
+  final Directory? _assetsRootOverride;
+  Directory? _cachedCoversRoot;
+
+  /// 本地书籍封面根目录：`<appDocumentsDir>/book_covers`；在无平台通道的单测下返回 null。
+  Future<Directory?> coverAssetsRoot() async {
+    if (_assetsRootOverride != null) {
+      if (!_assetsRootOverride.existsSync()) {
+        _assetsRootOverride.createSync(recursive: true);
+      }
+      return _assetsRootOverride;
+    }
+    if (_cachedCoversRoot != null) return _cachedCoversRoot;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory(p.join(docs.path, 'book_covers'));
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      _cachedCoversRoot = dir;
+      return dir;
+    } on Object {
+      return null;
+    }
+  }
+
+  /// 保存书籍封面字节，文件名带时间戳避免 Image.file 旧缓存串图，同时清理该书旧托管封面。
+  Future<String> saveCoverBytes(
+    String bookId,
+    Uint8List bytes, {
+    String ext = 'png',
+    String? oldCoverPath,
+  }) async {
+    final root = await coverAssetsRoot();
+    if (root == null || bytes.isEmpty) return '';
+    final safeId = bookId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    final safeExt = ext
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]'), '');
+    final finalExt = safeExt.isEmpty ? 'png' : safeExt;
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final file = File(p.join(root.path, '${safeId}_$stamp.$finalExt'));
+    await file.writeAsBytes(bytes, flush: true);
+    if (oldCoverPath != null &&
+        oldCoverPath.trim().isNotEmpty &&
+        oldCoverPath != file.path) {
+      await deleteManagedCover(oldCoverPath);
+    }
+    return file.path;
+  }
+
+  /// 仅删除位于书籍封面托管目录下的本地图片，绝不误删外部目录文件。
+  Future<void> deleteManagedCover(String coverPath) async {
+    final trimmed = coverPath.trim();
+    if (trimmed.isEmpty) return;
+    final root = await coverAssetsRoot();
+    if (root == null) return;
+    try {
+      final rootAbs = p.canonicalize(root.path);
+      final targetAbs = p.canonicalize(trimmed);
+      if (!p.isWithin(rootAbs, targetAbs)) return;
+      final file = File(targetAbs);
+      if (file.existsSync()) await file.delete();
+    } on Object {
+      // 忽略清理失败，不影响主流程。
+    }
+  }
+
+  /// 统一更新作品自定义封面（支持更换本地图片、清除封面图恢复默认渐变，以及切换封面配色）。
+  Future<Book> updateBookCover(
+    Book book, {
+    Uint8List? imageBytes,
+    String imageExt = 'png',
+    bool clearImage = false,
+    int? accentArgb,
+  }) async {
+    var nextCoverPath = book.coverPath;
+    if (imageBytes != null && imageBytes.isNotEmpty) {
+      final saved = await saveCoverBytes(
+        book.id,
+        imageBytes,
+        ext: imageExt,
+        oldCoverPath: book.coverPath,
+      );
+      if (saved.isNotEmpty) nextCoverPath = saved;
+    } else if (clearImage) {
+      await deleteManagedCover(book.coverPath);
+      nextCoverPath = '';
+    }
+    final updated = book.copyWith(
+      coverPath: nextCoverPath,
+      accentArgb: accentArgb ?? book.accentArgb,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await store.saveBook(updated);
+    return updated;
+  }
 
   Future<List<Book>> books() => store.books();
 
@@ -68,7 +170,7 @@ class BookRepo {
     bool withFirstChapter = true,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
-    final palette = _coverPalette;
+    final palette = coverPalette;
     final book = Book(
       id: newId('book'),
       title: title.trim().isEmpty ? '未命名作品' : title.trim(),
@@ -107,7 +209,13 @@ class BookRepo {
     book.copyWith(updatedAt: DateTime.now().millisecondsSinceEpoch),
   );
 
-  Future<void> deleteBook(String id) => store.deleteBook(id);
+  Future<void> deleteBook(String id) async {
+    final existing = await store.book(id);
+    await store.deleteBook(id);
+    if (existing != null && existing.coverPath.isNotEmpty) {
+      await deleteManagedCover(existing.coverPath);
+    }
+  }
 
   Future<Volume> createVolume(String bookId, {String? title}) async {
     final volumes = await store.volumes(bookId);
@@ -492,7 +600,8 @@ class BookRepo {
     );
   }
 
-  static const _coverPalette = <int>[
+  /// 书籍默认梯度封面的精选色板（新建作品与自定义封面配色共用）。
+  static const coverPalette = <int>[
     0xFF4E9EF5,
     0xFF7C6BF5,
     0xFFE06C9F,
@@ -501,6 +610,10 @@ class BookRepo {
     0xFF5AB0C9,
     0xFFB07CE8,
     0xFFE0574E,
+    0xFF2D7D9A,
+    0xFF5C7CFA,
+    0xFFD97757,
+    0xFF4B8B6F,
   ];
 }
 

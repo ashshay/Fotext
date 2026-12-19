@@ -20,6 +20,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
+import '../widgets/image_picker_helper.dart';
 import '../widgets/tavern_avatar.dart';
 import 'tavern_assets_pages.dart';
 import 'tavern_chat_page.dart';
@@ -253,6 +254,13 @@ class _TavernCharacterPageState extends State<TavernCharacterPage> {
     if (mounted) await _load();
   }
 
+  Future<void> _customizeAvatar() async {
+    final char = _char;
+    if (char == null) return;
+    final updated = await showCharacterAvatarSheet(context, character: char);
+    if (updated != null && mounted) await _load();
+  }
+
   Future<void> _moreMenu() async {
     final char = _char;
     if (char == null) return;
@@ -260,6 +268,12 @@ class _TavernCharacterPageState extends State<TavernCharacterPage> {
       context,
       title: char.name,
       choices: [
+        const FrostedChoice(
+          value: 'avatar',
+          label: '自定义头像',
+          subtitle: '更换本地图片或恢复默认首字头像',
+          leading: GlyphIcon(FrostedGlyphs.image, size: 18),
+        ),
         const FrostedChoice(
           value: 'edit',
           label: '编辑角色卡 (V2/V3 完整字段)',
@@ -305,6 +319,8 @@ class _TavernCharacterPageState extends State<TavernCharacterPage> {
     );
     if (action == null || !mounted) return;
     switch (action) {
+      case 'avatar':
+        await _customizeAvatar();
       case 'edit':
         await pushPage(context, TavernCharacterEditorPage(character: char));
         if (mounted) await _load();
@@ -394,11 +410,19 @@ class _TavernCharacterPageState extends State<TavernCharacterPage> {
                     children: [
                       Row(
                         children: [
-                          TavernAvatar(
-                            name: char.name,
-                            imagePath: char.avatarPath,
-                            size: 68,
-                            radius: AppCorner.lg,
+                          Tooltip(
+                            message: '自定义头像',
+                            child: GestureDetector(
+                              key: const ValueKey('tavern-char-avatar-trigger'),
+                              onTap: _customizeAvatar,
+                              child: TavernAvatar(
+                                name: char.name,
+                                imagePath: char.avatarPath,
+                                size: 68,
+                                radius: AppCorner.lg,
+                                showEditBadge: true,
+                              ),
+                            ),
                           ),
                           const SizedBox(width: 14),
                           Expanded(
@@ -676,7 +700,10 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
   late final List<String> _altGreetings = List<String>.of(
     widget.character?.alternateGreetings ?? const [],
   );
-  late String _avatarPath = widget.character?.avatarPath ?? '';
+  late final String _avatarPath = widget.character?.avatarPath ?? '';
+  Uint8List? _pendingAvatarBytes;
+  String _pendingAvatarExt = 'png';
+  bool _clearAvatar = false;
   late double _talkativeness = widget.character?.talkativeness ?? 0.5;
   late final FormDraftBinding _draft;
 
@@ -724,28 +751,30 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
     super.dispose();
   }
 
-  Future<void> _pickAvatar() async {
-    final picked = await FilePicker.platform.pickFiles(
-      type: FileType.image,
-      withData: true,
-    );
-    final file = picked?.files.firstOrNull;
-    if (file == null || !mounted) return;
-    var bytes = file.bytes;
-    if (bytes == null && file.path != null) {
-      bytes = await File(file.path!).readAsBytes();
+  bool get _hasActiveAvatar {
+    if (_pendingAvatarBytes != null && _pendingAvatarBytes!.isNotEmpty) {
+      return true;
     }
-    if (bytes == null || !mounted) return;
-    final id = widget.character?.id ?? newId('char');
-    final ext = file.name.contains('.')
-        ? file.name.split('.').last.toLowerCase()
-        : 'png';
-    final path = await context.read<TavernRepo>().saveAssetBytes(
-      bytes,
-      subDir: 'avatars',
-      fileName: '$id.$ext',
-    );
-    if (mounted && path.isNotEmpty) setState(() => _avatarPath = path);
+    if (_clearAvatar) return false;
+    final trimmed = _avatarPath.trim();
+    return trimmed.isNotEmpty && File(trimmed).existsSync();
+  }
+
+  Future<void> _pickAvatar() async {
+    final picked = await pickImageBytes(context);
+    if (picked == null || !mounted) return;
+    setState(() {
+      _pendingAvatarBytes = picked.bytes;
+      _pendingAvatarExt = picked.ext;
+      _clearAvatar = false;
+    });
+  }
+
+  void _resetAvatar() {
+    setState(() {
+      _pendingAvatarBytes = null;
+      _clearAvatar = true;
+    });
   }
 
   Future<void> _save() async {
@@ -754,6 +783,26 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
       showFrostedToast(context, '请先填角色名字');
       return;
     }
+    final repo = context.read<TavernRepo>();
+    final charId = widget.character?.id ?? newId('char');
+    final oldAvatarPath = widget.character?.avatarPath ?? '';
+    var finalAvatarPath = _avatarPath;
+    if (_pendingAvatarBytes != null && _pendingAvatarBytes!.isNotEmpty) {
+      final saved = await repo.saveAvatarBytes(
+        charId,
+        _pendingAvatarBytes!,
+        ext: _pendingAvatarExt,
+        oldAvatarPath: oldAvatarPath,
+      );
+      if (saved.isNotEmpty) finalAvatarPath = saved;
+    } else if (_clearAvatar) {
+      await repo.deleteManagedAsset(oldAvatarPath);
+      finalAvatarPath = '';
+    }
+    if (oldAvatarPath.isNotEmpty && oldAvatarPath != finalAvatarPath) {
+      evictFileImageCache(oldAvatarPath);
+    }
+    if (!mounted) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     final tags = _tags.text
         .split(RegExp(r'[,，]+'))
@@ -761,10 +810,10 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
     final char = StCharacter(
-      id: widget.character?.id ?? newId('char'),
+      id: charId,
       name: name,
       nickname: _nickname.text.trim(),
-      avatarPath: _avatarPath,
+      avatarPath: finalAvatarPath,
       description: _desc.text.trim(),
       personality: _personality.text.trim(),
       scenario: _scenario.text.trim(),
@@ -786,10 +835,17 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
       createdAt: widget.character?.createdAt ?? now,
       updatedAt: now,
     );
-    await context.read<TavernRepo>().saveCharacter(char);
+    await repo.saveCharacter(char);
     _draft.clearAndDetach();
     if (!mounted) return;
-    context.read<ChromeController>().requestTavernRefresh();
+    try {
+      Provider.of<ChromeController>(
+        context,
+        listen: false,
+      ).requestTavernRefresh();
+    } on ProviderNotFoundException {
+      // 独立单测未挂载 ChromeController 时静默忽略。
+    }
     Navigator.of(context).pop(char);
   }
 
@@ -816,34 +872,104 @@ class _TavernCharacterEditorPageState extends State<TavernCharacterEditorPage> {
             const SizedBox(height: 10),
           ],
           FrostedCard(
-            child: Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                GestureDetector(
-                  onTap: _pickAvatar,
-                  child: TavernAvatar(
-                    name: _name.text.isEmpty ? '角' : _name.text,
-                    imagePath: _avatarPath,
-                    size: 64,
-                    radius: AppCorner.lg,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    children: [
-                      TextField(
-                        controller: _name,
-                        decoration: const InputDecoration(hintText: '角色名'),
-                      ),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: _nickname,
-                        decoration: const InputDecoration(
-                          hintText: 'V3 昵称（可选，优先替换 {{char}}）',
+                Row(
+                  children: [
+                    Tooltip(
+                      message: '自定义头像',
+                      child: GestureDetector(
+                        key: const ValueKey('tavern-editor-avatar-trigger'),
+                        onTap: _pickAvatar,
+                        child: TavernAvatar(
+                          name: _name.text.isEmpty ? '角' : _name.text,
+                          imagePath: _avatarPath,
+                          previewBytes: _pendingAvatarBytes,
+                          hideImage: _clearAvatar && _pendingAvatarBytes == null,
+                          size: 64,
+                          radius: AppCorner.lg,
+                          showEditBadge: true,
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        children: [
+                          TextField(
+                            controller: _name,
+                            decoration: const InputDecoration(hintText: '角色名'),
+                          ),
+                          const SizedBox(height: 6),
+                          TextField(
+                            controller: _nickname,
+                            decoration: const InputDecoration(
+                              hintText: 'V3 昵称（可选，优先替换 {{char}}）',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    FrostedTapSurface(
+                      pill: true,
+                      fill: context.accent.withValues(alpha: 0.14),
+                      onPressed: _pickAvatar,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GlyphIcon(
+                              FrostedGlyphs.image,
+                              size: 13,
+                              color: context.accent,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              _hasActiveAvatar ? '更换头像' : '自定义头像',
+                              style: AppTextStyle.caption2
+                                  .of(context)
+                                  .copyWith(
+                                    color: context.accent,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (_hasActiveAvatar)
+                      FrostedTapSurface(
+                        pill: true,
+                        fill: context.scheme.surfaceContainerHighest.withValues(
+                          alpha: 0.6,
+                        ),
+                        onPressed: _resetAvatar,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          child: Text(
+                            '恢复默认头像',
+                            style: AppTextStyle.caption2
+                                .of(context)
+                                .copyWith(color: context.inkSecondary),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ],
             ),

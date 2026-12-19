@@ -53,6 +53,53 @@ class TavernRepo {
     return file.path;
   }
 
+  /// 保存头像到 `avatars/`，文件名带时间戳确保 Image.file 不命中旧缓存，并清理旧托管头像。
+  Future<String> saveAvatarBytes(
+    String id,
+    Uint8List bytes, {
+    String ext = 'png',
+    String? oldAvatarPath,
+    String prefix = '',
+  }) async {
+    if (bytes.isEmpty) return '';
+    final safeId = id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    final safeExt = ext
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]'), '');
+    final finalExt = safeExt.isEmpty ? 'png' : safeExt;
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final path = await saveAssetBytes(
+      bytes,
+      subDir: 'avatars',
+      fileName: '$prefix${safeId}_$stamp.$finalExt',
+    );
+    if (path.isNotEmpty &&
+        oldAvatarPath != null &&
+        oldAvatarPath.trim().isNotEmpty &&
+        oldAvatarPath != path) {
+      await deleteManagedAsset(oldAvatarPath);
+    }
+    return path;
+  }
+
+  /// 仅删除位于 `tavern_assets` 托管目录下的文件，绝不误删外部用户相册图片。
+  Future<void> deleteManagedAsset(String filePath) async {
+    final trimmed = filePath.trim();
+    if (trimmed.isEmpty) return;
+    final root = await assetsRoot();
+    if (root == null) return;
+    try {
+      final rootAbs = p.canonicalize(root.path);
+      final targetAbs = p.canonicalize(trimmed);
+      if (!p.isWithin(rootAbs, targetAbs)) return;
+      final file = File(targetAbs);
+      if (file.existsSync()) await file.delete();
+    } on Object {
+      // 忽略清理失败，不影响主流程。
+    }
+  }
+
   Future<Uint8List?> readAssetBytes(String filePath) async {
     if (filePath.trim().isEmpty) return null;
     try {
@@ -74,7 +121,41 @@ class TavernRepo {
     character.copyWith(updatedAt: DateTime.now().millisecondsSinceEpoch),
   );
 
-  Future<void> deleteCharacter(String id) => store.deleteStCharacter(id);
+  /// 自定义或重置角色卡头像：落盘新图片、清理旧托管图并写回数据库。
+  Future<StCharacter> updateCharacterAvatar(
+    StCharacter character, {
+    Uint8List? imageBytes,
+    String imageExt = 'png',
+    bool clearAvatar = false,
+  }) async {
+    var nextPath = character.avatarPath;
+    if (imageBytes != null && imageBytes.isNotEmpty) {
+      final saved = await saveAvatarBytes(
+        character.id,
+        imageBytes,
+        ext: imageExt,
+        oldAvatarPath: character.avatarPath,
+      );
+      if (saved.isNotEmpty) nextPath = saved;
+    } else if (clearAvatar) {
+      await deleteManagedAsset(character.avatarPath);
+      nextPath = '';
+    }
+    final updated = character.copyWith(
+      avatarPath: nextPath,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await store.saveStCharacter(updated);
+    return updated;
+  }
+
+  Future<void> deleteCharacter(String id) async {
+    final existing = await store.stCharacter(id);
+    await store.deleteStCharacter(id);
+    if (existing != null && existing.avatarPath.isNotEmpty) {
+      await deleteManagedAsset(existing.avatarPath);
+    }
+  }
 
   /// 从 PNG / JSON / CHARX 字节一键导入角色卡（含头像、内嵌世界书、绑定正则、V3 表情立绘）。
   Future<StCharacter> importCharacterBytes(

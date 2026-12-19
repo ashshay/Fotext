@@ -12,6 +12,7 @@ import '../../data/tavern_repo.dart';
 import '../chrome.dart';
 import '../nav.dart';
 import '../theme.dart';
+import '../widgets/back_to_top_overlay.dart';
 import '../widgets/common.dart';
 import '../widgets/capsule_segmented_control.dart';
 import '../widgets/glyphs.dart';
@@ -39,6 +40,9 @@ class TavernHomePage extends StatefulWidget {
 }
 
 class _TavernHomePageState extends State<TavernHomePage> {
+  final ScrollController _charScroll = ScrollController();
+  final ScrollController _groupScroll = ScrollController();
+  final ScrollController _recentScroll = ScrollController();
   _TavernSection _section = _TavernSection.characters;
   List<StCharacter> _characters = const [];
   List<StGroup> _groups = const [];
@@ -56,6 +60,9 @@ class _TavernHomePageState extends State<TavernHomePage> {
 
   @override
   void dispose() {
+    _charScroll.dispose();
+    _groupScroll.dispose();
+    _recentScroll.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -221,6 +228,64 @@ class _TavernHomePageState extends State<TavernHomePage> {
     }
   }
 
+  Future<void> _characterMenu(StCharacter char) async {
+    final action = await showFrostedChoices<String>(
+      context,
+      title: char.name,
+      choices: [
+        const FrostedChoice(
+          value: 'avatar',
+          label: '自定义头像',
+          subtitle: '更换本地图片或恢复默认首字头像',
+          leading: GlyphIcon(FrostedGlyphs.image, size: 18),
+        ),
+        const FrostedChoice(
+          value: 'edit',
+          label: '编辑角色卡',
+          leading: GlyphIcon(FrostedGlyphs.edit, size: 18),
+        ),
+        FrostedChoice(
+          value: 'favorite',
+          label: char.favorite ? '取消收藏' : '收藏置顶',
+          leading: const GlyphIcon(FrostedGlyphs.star, size: 18),
+        ),
+        const FrostedChoice(
+          value: 'delete',
+          label: '删除角色卡',
+          destructive: true,
+          leading: GlyphIcon(FrostedGlyphs.delete, size: 18),
+        ),
+      ],
+    );
+    if (action == null || !mounted) return;
+    final repo = context.read<TavernRepo>();
+    switch (action) {
+      case 'avatar':
+        final updated = await showCharacterAvatarSheet(
+          context,
+          character: char,
+        );
+        if (updated != null && mounted) await _load();
+      case 'edit':
+        await pushPage(context, TavernCharacterEditorPage(character: char));
+        if (mounted) await _load();
+      case 'favorite':
+        await repo.saveCharacter(char.copyWith(favorite: !char.favorite));
+        if (mounted) await _load();
+      case 'delete':
+        final ok = await showFrostedConfirm(
+          context,
+          title: '删除角色「${char.name}」？',
+          message: '该角色的全部对话存档、专属世界书与正则都会一并删除。',
+          destructive: true,
+          confirmText: '删除',
+        );
+        if (ok != true || !mounted) return;
+        await repo.deleteCharacter(char.id);
+        if (mounted) await _load();
+    }
+  }
+
   Future<void> _openGroupChat(StGroup group) async {
     final repo = context.read<TavernRepo>();
     final settings = context.read<FotextSettings>();
@@ -369,8 +434,12 @@ class _TavernHomePageState extends State<TavernHomePage> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final cols = gridColumnsFor(constraints.maxWidth);
-        return CustomScrollView(
-          slivers: [
+        return ScrollBackToTopOverlay(
+          controller: _charScroll,
+          topOffset: 8,
+          child: CustomScrollView(
+            controller: _charScroll,
+            slivers: [
             SliverToBoxAdapter(
               child: Padding(
                 padding: EdgeInsets.fromLTRB(
@@ -429,11 +498,13 @@ class _TavernHomePageState extends State<TavernHomePage> {
                       TavernCharacterPage(characterId: c.id),
                       selection: c.id,
                     ),
+                    onLongPress: () => _characterMenu(c),
                   );
                 }, childCount: filtered.length),
               ),
             ),
           ],
+          ),
         );
       },
     );
@@ -480,14 +551,18 @@ class _TavernHomePageState extends State<TavernHomePage> {
         ),
       );
     }
-    return ListView.separated(
-      padding: EdgeInsets.fromLTRB(
-        context.pageHorizontalPadding,
-        2,
-        context.pageHorizontalPadding,
-        pageBottomInset(context),
-      ),
-      itemCount: _groups.length,
+    return ScrollBackToTopOverlay(
+      controller: _groupScroll,
+      topOffset: 8,
+      child: ListView.separated(
+        controller: _groupScroll,
+        padding: EdgeInsets.fromLTRB(
+          context.pageHorizontalPadding,
+          2,
+          context.pageHorizontalPadding,
+          pageBottomInset(context),
+        ),
+        itemCount: _groups.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
         final g = _groups[index];
@@ -536,6 +611,7 @@ class _TavernHomePageState extends State<TavernHomePage> {
           ),
         );
       },
+    ),
     );
   }
 
@@ -549,14 +625,18 @@ class _TavernHomePageState extends State<TavernHomePage> {
     }
     final charById = {for (final c in _characters) c.id: c};
     final groupById = {for (final g in _groups) g.id: g};
-    return ListView.separated(
-      padding: EdgeInsets.fromLTRB(
-        context.pageHorizontalPadding,
-        2,
-        context.pageHorizontalPadding,
-        pageBottomInset(context),
-      ),
-      itemCount: _recentChats.length,
+    return ScrollBackToTopOverlay(
+      controller: _recentScroll,
+      topOffset: 8,
+      child: ListView.separated(
+        controller: _recentScroll,
+        padding: EdgeInsets.fromLTRB(
+          context.pageHorizontalPadding,
+          2,
+          context.pageHorizontalPadding,
+          pageBottomInset(context),
+        ),
+        itemCount: _recentChats.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
         final chat = _recentChats[index];
@@ -613,20 +693,27 @@ class _TavernHomePageState extends State<TavernHomePage> {
           ),
         );
       },
+    ),
     );
   }
 }
 
 class _CharacterGridTile extends StatelessWidget {
-  const _CharacterGridTile({required this.character, required this.onTap});
+  const _CharacterGridTile({
+    required this.character,
+    required this.onTap,
+    required this.onLongPress,
+  });
 
   final StCharacter character;
   final VoidCallback onTap;
+  final VoidCallback onLongPress;
 
   @override
   Widget build(BuildContext context) {
     return FrostedCard(
       onPressed: onTap,
+      onLongPress: onLongPress,
       padding: const EdgeInsets.all(10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

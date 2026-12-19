@@ -273,6 +273,21 @@ class _SettingsDataPageState extends State<SettingsDataPage> {
       final archive = Archive()
         ..addFile(ArchiveFile('fotext-backup.json', jsonBytes.length, jsonBytes));
 
+      // 把本地书籍封面目录一并打包进 ZIP。
+      final coversDir = await repo.coverAssetsRoot();
+      if (coversDir != null && coversDir.existsSync()) {
+        for (final entity in coversDir.listSync(recursive: true)) {
+          if (entity is! File) continue;
+          final rel = p
+              .relative(entity.path, from: coversDir.path)
+              .replaceAll('\\', '/');
+          final fileBytes = await entity.readAsBytes();
+          archive.addFile(
+            ArchiveFile('book_covers/$rel', fileBytes.length, fileBytes),
+          );
+        }
+      }
+
       // 把本地 tavern_assets 图片目录一并打包进 ZIP。
       final assetsDir = await tavernRepo.assetsRoot();
       if (assetsDir != null && assetsDir.existsSync()) {
@@ -337,6 +352,16 @@ class _SettingsDataPageState extends State<SettingsDataPage> {
       final repo = context.read<BookRepo>();
       final store = context.read<FotextStore>();
       final tavernRepo = context.read<TavernRepo>();
+      final coversDir = await repo.coverAssetsRoot();
+      final coverBytesByRel = <String, Uint8List>{};
+      for (final entry in archive.files) {
+        if (!entry.isFile) continue;
+        final name = entry.name.replaceAll('\\', '/');
+        if (!name.startsWith('book_covers/')) continue;
+        final rel = name.substring('book_covers/'.length);
+        if (rel.isEmpty || rel.contains('..')) continue;
+        coverBytesByRel[rel] = Uint8List.fromList(entry.content as List<int>);
+      }
       final books = (payload['books'] as List?) ?? const [];
       var restored = 0;
       for (final entry in books) {
@@ -345,13 +370,36 @@ class _SettingsDataPageState extends State<SettingsDataPage> {
         final created = await repo.createBook(
           title: '${bookMap['title'] ?? '未命名'}',
           synopsis: '${bookMap['synopsis'] ?? ''}',
+          accentArgb: (bookMap['accentArgb'] as num?)?.toInt(),
           styleNote: '${bookMap['styleNote'] ?? ''}',
           povNote: '${bookMap['povNote'] ?? ''}',
           worldNote: '${bookMap['worldNote'] ?? ''}',
         );
         final bookSys = '${bookMap['systemPrompt'] ?? ''}';
-        if (bookSys.isNotEmpty) {
-          await repo.saveBook(created.copyWith(systemPrompt: bookSys));
+        var restoredCoverPath = '';
+        final rawCoverPath = '${bookMap['coverPath'] ?? ''}'.replaceAll('\\', '/');
+        if (rawCoverPath.isNotEmpty && coversDir != null) {
+          final idx = rawCoverPath.indexOf('book_covers/');
+          final rel = idx >= 0
+              ? rawCoverPath.substring(idx + 'book_covers/'.length)
+              : p.basename(rawCoverPath);
+          final coverBytes = coverBytesByRel[rel];
+          if (coverBytes != null && coverBytes.isNotEmpty) {
+            final ext = rel.contains('.') ? rel.split('.').last : 'png';
+            restoredCoverPath = await repo.saveCoverBytes(
+              created.id,
+              coverBytes,
+              ext: ext,
+            );
+          }
+        }
+        if (bookSys.isNotEmpty || restoredCoverPath.isNotEmpty) {
+          await repo.saveBook(
+            created.copyWith(
+              systemPrompt: bookSys.isNotEmpty ? bookSys : null,
+              coverPath: restoredCoverPath.isNotEmpty ? restoredCoverPath : null,
+            ),
+          );
         }
         final workspace = await repo.workspace(created.id);
         final baseVolume = workspace?.volumes.first;
@@ -552,6 +600,7 @@ class _SettingsDataPageState extends State<SettingsDataPage> {
     'dailyGoal': book.dailyGoal,
     'wordCount': book.wordCount,
     'accentArgb': book.accentArgb,
+    'coverPath': book.coverPath,
   };
 
   @override

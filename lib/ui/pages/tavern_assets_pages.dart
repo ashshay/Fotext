@@ -20,6 +20,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/draft_binding.dart';
 import '../widgets/glyphs.dart';
+import '../widgets/image_picker_helper.dart';
 import '../widgets/tavern_avatar.dart';
 
 Future<({String name, Uint8List bytes})?> _pickFileBytes(
@@ -226,21 +227,15 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
   }
 
   Future<void> _pickAvatar() async {
-    final picked = await _pickFileBytes(context, const [
-      'png',
-      'jpg',
-      'jpeg',
-      'webp',
-    ]);
+    final picked = await pickImageBytes(context);
     if (picked == null || !mounted) return;
     final id = widget.persona?.id ?? newId('persona');
-    final ext = picked.name.contains('.')
-        ? picked.name.split('.').last.toLowerCase()
-        : 'png';
-    final path = await widget.repo.saveAssetBytes(
+    final path = await widget.repo.saveAvatarBytes(
+      id,
       picked.bytes,
-      subDir: 'avatars',
-      fileName: 'p-$id.$ext',
+      ext: picked.ext,
+      oldAvatarPath: _avatarPath,
+      prefix: 'p-',
     );
     if (mounted && path.isNotEmpty) setState(() => _avatarPath = path);
   }
@@ -321,6 +316,7 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
                     name: _name.text.isEmpty ? '你' : _name.text,
                     imagePath: _avatarPath,
                     size: 52,
+                    showEditBadge: true,
                   ),
                 ),
                 const SizedBox(width: 10),

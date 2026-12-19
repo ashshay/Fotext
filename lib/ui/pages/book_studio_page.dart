@@ -10,6 +10,8 @@ import '../../data/models.dart';
 import '../chrome.dart';
 import '../nav.dart';
 import '../theme.dart';
+import '../widgets/back_to_top_overlay.dart';
+import '../widgets/book_cover.dart';
 import '../widgets/book_export_sheet.dart';
 import '../widgets/chapter_meta_sheets.dart';
 import '../widgets/common.dart';
@@ -34,6 +36,7 @@ class BookStudioPage extends StatefulWidget {
 }
 
 class _BookStudioPageState extends State<BookStudioPage> {
+  final ScrollController _scroll = ScrollController();
   BookWorkspace? _workspace;
   bool _loading = true;
   bool _batchMode = false;
@@ -43,6 +46,12 @@ class _BookStudioPageState extends State<BookStudioPage> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -601,12 +610,25 @@ class _BookStudioPageState extends State<BookStudioPage> {
     if (mounted) await _load();
   }
 
+  Future<void> _editCover(Book book) async {
+    final updated = await showBookCoverSheet(context, book: book);
+    if (updated != null && mounted) {
+      await _load();
+    }
+  }
+
   Future<void> _bookMenu(Book book) async {
     final repo = context.read<BookRepo>();
     final action = await showFrostedChoices<String>(
       context,
       title: '作品设定',
       choices: const [
+        FrostedChoice(
+          value: 'cover',
+          label: '自定义封面',
+          subtitle: '从本地选图、更换配色或恢复默认封面',
+          leading: GlyphIcon(FrostedGlyphs.image, size: 18),
+        ),
         FrostedChoice(
           value: 'export',
           label: '导出书籍',
@@ -638,7 +660,10 @@ class _BookStudioPageState extends State<BookStudioPage> {
       ],
     );
     if (action == null || !mounted) return;
-    if (action == 'export') {
+    if (action == 'cover') {
+      await _editCover(book);
+      return;
+    } else if (action == 'export') {
       await _exportBook();
       return;
     } else if (action == 'batch') {
@@ -754,21 +779,27 @@ class _BookStudioPageState extends State<BookStudioPage> {
               message: '它可能已经被删除。',
               icon: FotextGlyphs.shelf,
             )
-          : ListView(
-              padding: EdgeInsets.only(
-                top: pageTopInset(context),
-                bottom: pageBottomInset(context),
-              ),
-              children: [
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    context.pageHorizontalPadding,
-                    4,
-                    context.pageHorizontalPadding,
-                    0,
-                  ),
-                  child: _OverviewCard(workspace: workspace),
+          : ScrollBackToTopOverlay(
+              controller: _scroll,
+              child: ListView(
+                controller: _scroll,
+                padding: EdgeInsets.only(
+                  top: pageTopInset(context),
+                  bottom: pageBottomInset(context),
                 ),
+                children: [
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      context.pageHorizontalPadding,
+                      4,
+                      context.pageHorizontalPadding,
+                      0,
+                    ),
+                    child: _OverviewCard(
+                      workspace: workspace,
+                      onEditCover: () => unawaited(_editCover(workspace.book)),
+                    ),
+                  ),
                 Padding(
                   padding: EdgeInsets.fromLTRB(
                     context.pageHorizontalPadding,
@@ -907,28 +938,48 @@ class _BookStudioPageState extends State<BookStudioPage> {
                 ],
               ],
             ),
+            ),
       ),
     );
   }
 }
 
 class _OverviewCard extends StatelessWidget {
-  const _OverviewCard({required this.workspace});
+  const _OverviewCard({required this.workspace, required this.onEditCover});
 
   final BookWorkspace workspace;
+  final VoidCallback onEditCover;
 
   @override
   Widget build(BuildContext context) {
     final book = workspace.book;
     return FrostedCard(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-      child: Column(
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
+          Tooltip(
+            message: '自定义封面',
+            child: GestureDetector(
+              key: const ValueKey('book-studio-cover-trigger'),
+              onTap: onEditCover,
+              child: SizedBox(
+                width: 56,
+                height: 78,
+                child: BookCover(
+                  book: book,
+                  radius: AppCorner.sm,
+                  showEditBadge: true,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
                   book.synopsis.isEmpty ? '还没有简介' : book.synopsis,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
@@ -936,23 +987,22 @@ class _OverviewCard extends StatelessWidget {
                       .of(context)
                       .copyWith(color: context.inkSecondary),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              FrostedTag(label: '${formatCount(book.wordCount)} 字'),
-              const SizedBox(width: 6),
-              FrostedTag(label: '${workspace.volumes.length} 卷'),
-              const SizedBox(width: 6),
-              FrostedTag(label: '${workspace.chapters.length} 章'),
-              const SizedBox(width: 6),
-              FrostedTag(
-                label: '目标 ${formatCount(book.dailyGoal)}/天',
-                color: context.inkSecondary,
-              ),
-            ],
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    FrostedTag(label: '${formatCount(book.wordCount)} 字'),
+                    FrostedTag(label: '${workspace.volumes.length} 卷'),
+                    FrostedTag(label: '${workspace.chapters.length} 章'),
+                    FrostedTag(
+                      label: '目标 ${formatCount(book.dailyGoal)}/天',
+                      color: context.inkSecondary,
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ],
       ),

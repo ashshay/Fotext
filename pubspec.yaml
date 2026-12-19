@@ -2,7 +2,7 @@ name: fotext
 description: "Fotext — 长篇 AI 写作与阅读客户端（prism_ui 液态玻璃设计语言）。"
 publish_to: 'none'
 
-version: 0.2.0+2
+version: 0.3.0+3
 
 environment:
   sdk: ^3.10.0
